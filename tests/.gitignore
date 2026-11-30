@@ -37,3 +37,5 @@ ggml-common.h
 !moe-paging/distributed/analyze-expert-reader-bench.py
 !moe-paging/distributed/test-expert-reader-bench.py
 !moe-paging/distributed/run-expert-reader-bench.sh
+!moe-paging/distributed/reader-bench-kit.py
+!moe-paging/distributed/test-reader-bench-kit.py

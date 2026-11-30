@@ -19,7 +19,7 @@ def summarize(paths):
             raise ValueError(f"{path}: expected successful, unverified performance measurement")
         key = tuple(data.get(k) for k in ("manifest_sha256", "requests", "requested_bytes", "cache_state",
                                          "warmup_requests", "workload", "revision", "os", "binary_arch",
-                                         "windows_native_architecture", "windows_native_machine", "timeout_ms"))
+                                         "windows_native_architecture", "windows_native_machine", "timeout_ms", "memory_sampling_requested"))
         if comparison is not None and key != comparison:
             raise ValueError(f"{path}: incompatible trace, request count or execution conditions")
         comparison = key
@@ -28,6 +28,11 @@ def summarize(paths):
                      latency_p95=data["latency_ns"]["p95"],
                      peak_ws=data.get("process_memory", {}).get("peak_working_set_bytes"),
                      private_commit=data.get("process_memory", {}).get("private_commit_bytes"))
+        diagnostics = data.get("system_memory") or {}
+        for key in ("min_available_physical_bytes", "page_fault_delta"):
+            stats[key] = diagnostics.get(key)
+        for key in ("cpu_ns_per_request", "cpu_ns_per_byte", "effective_service_concurrency", "requests_per_second"):
+            stats[key] = data.get(key)
         cpu = data.get("cpu")
         if isinstance(cpu, dict):
             stats.update(user_cpu_ns=cpu["user_ns"], kernel_cpu_ns=cpu["kernel_ns"])
@@ -38,28 +43,82 @@ def summarize(paths):
         for key in sorted(set().union(*(row.keys() for row in rows))):
             samples = [row[key] for row in rows if row.get(key) is not None]
             values[key] = (dict(median=statistics.median(samples), min=min(samples), max=max(samples),
-                                measured=len(samples)) if samples else None)
+                                measured=len(samples), mean=statistics.mean(samples),
+                                stddev=statistics.pstdev(samples),
+                                cv=statistics.pstdev(samples) / statistics.mean(samples) if statistics.mean(samples) else None)
+                           if samples else None)
         output.append(dict(mode=mode, readers=readers, queue_depth=depth, trials=len(rows), **values))
+    benchmarks = {(r["mode"], r["readers"]): r["throughput"]["median"] for r in output}
+    for row in output:
+        for key, mode in (("ratio_to_shared_1", ("shared", 1)), ("ratio_to_overlapped_2", ("overlapped", 2))):
+            row[key] = row["throughput"]["median"] / benchmarks[mode] if mode in benchmarks else None
     return {"conditions": comparison, "results": output}
 
 
+def summarize_repetitions(paths):
+    groups = defaultdict(lambda: {"results": [], "failures": [], "seen": set()})
+    keys = ("host", "role", "workload", "cache_state", "manifest_sha256", "executable_sha256", "memory_sampling_requested")
+    for path in paths:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record["trial_version"] != 1 or record["status"] not in ("ok", "failed", "running"):
+            raise ValueError(f"{path}: invalid trial record")
+        conditions = tuple(record[key] for key in keys)
+        group = groups[conditions]
+        trial_key = (path.parent.resolve(), record["sequence"])
+        if trial_key in group["seen"]:
+            raise ValueError(f"{path}: duplicate trial")
+        group["seen"].add(trial_key)
+        if record["status"] != "ok":
+            group["failures"].append({**record, "path": str(path)})
+            continue
+        name = record["result"]
+        if Path(name).name != name or record["exit_code"] != 0:
+            raise ValueError(f"{path}: invalid successful result reference")
+        result = path.with_name(name)
+        data = json.loads(result.read_text(encoding="utf-8"))
+        if any(record[key] != data[key] for key in ("mode", "readers", "workload", "cache_state", "manifest_sha256",
+                                                    "memory_sampling_requested")):
+            raise ValueError(f"{path}: result does not match the trial")
+        group["results"].append(result)
+    output = []
+    for condition, group in groups.items():
+        report = summarize(group["results"])
+        counts = defaultdict(int)
+        for error in group["failures"]:
+            counts[(error["mode"], error["readers"])] += 1
+        for row in report["results"]:
+            row["failed_trials"] = counts.pop((row["mode"], row["readers"]), 0)
+        for (mode, readers), count in counts.items():
+            report["results"].append({"mode": mode, "readers": readers, "trials": 0, "failed_trials": count})
+        output.append({"group": dict(zip(keys, condition)), "report": report, "failures": group["failures"]})
+    return {"groups": output}
+
+
 def markdown(result):
-    lines = ["| Mode | Readers | Trials | MiB/s p50 | Service p50 / p95 / p99 (us) | Peak WS (MiB) |",
+    if "groups" in result:
+        return "\n".join(f"## {g['group']['host']} / {g['group']['workload']} / {g['group']['cache_state']}\n\n"
+                          + markdown(g["report"]) for g in result["groups"])
+    lines = ["| Mode | Readers | Valid / failed | MiB/s p50 | Service p50 / p95 / p99 (us) | Peak WS (MiB) |",
              "|---|---:|---:|---:|---:|---:|"]
     for r in result["results"]:
+        trial_count = f"{r['trials']} / {r.get('failed_trials', 0)}"
+        if not r["trials"]:
+            lines.append(f"| {r['mode']} | {r['readers']} | {trial_count} | - | - | - |")
+            continue
         us = " / ".join(f"{r[k]['median']/1000:.2f}" for k in ("p50", "p95", "p99"))
         ws = "-" if r["peak_ws"] is None else f"{r['peak_ws']['median']/1048576:.1f}"
-        lines.append(f"| {r['mode']} | {r['readers']} | {r['trials']} | {r['throughput']['median']:.1f} | {us} | {ws} |")
+        lines.append(f"| {r['mode']} | {r['readers']} | {trial_count} | {r['throughput']['median']:.1f} | {us} | {ws} |")
     return "\n".join(lines) + "\n"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trials", type=Path, nargs="+")
+    parser.add_argument("--repetitions", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        report = summarize(args.trials)
+        report = (summarize_repetitions if args.repetitions else summarize)(args.trials)
         args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         args.output.with_suffix(".md").write_text(markdown(report), encoding="utf-8")
     except (OSError, ValueError, KeyError, TypeError) as error:

@@ -216,3 +216,5 @@ OVERLAPPED concurrency raised tail latency on the warm subset.
 Record per-phase latency, memory pressure and performance under
 compute contention before selection. The uncontrolled screening
 order and ARM emulation limit conclusions about Intel ranking.
+
+See [Phase 2B-12B1](phase2b-12b1-reader-reproducibility.md) for first-pass context, repeat procedures and Pager integration design.

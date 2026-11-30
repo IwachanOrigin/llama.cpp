@@ -195,6 +195,25 @@ inline int run(int argc, char ** argv) {
     const auto alloc_ns = ns(alloc_start);
     std::vector<measurement> samples(requests.size());
     uint64_t startup_ns = 0;
+    const char * memory_option = std::getenv("LLAMA_READER_BENCH_MEMORY_SAMPLE");
+    const bool sample_memory = memory_option && std::strcmp(memory_option, "1") == 0;
+    json memory_diagnostic = nullptr;
+#ifdef _WIN32
+    const auto memory_snapshot = [] {
+        MEMORYSTATUSEX system{};
+        system.dwLength = sizeof(system);
+        PROCESS_MEMORY_COUNTERS process{};
+        json result = json::object();
+        if (GlobalMemoryStatusEx(&system)) {
+            result["available_physical_bytes"] = system.ullAvailPhys;
+            result["total_physical_bytes"] = system.ullTotalPhys;
+        }
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &process, sizeof(process))) {
+            result["page_faults"] = process.PageFaultCount;
+        }
+        return result;
+    };
+#endif
     auto execute = [&](size_t count, bool measured) {
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
@@ -206,6 +225,28 @@ inline int run(int argc, char ** argv) {
         bool go = false;
         auto origin = steady_clock::now();
         std::vector<std::thread> threads;
+#ifdef _WIN32
+        std::mutex monitor_mutex;
+        std::condition_variable monitor_changed;
+        bool joined = false;
+        uint64_t samples_taken = 0, min_available = UINT64_MAX;
+        const auto before = measured ? memory_snapshot() : json(nullptr);
+        std::thread monitor;
+        if (measured && sample_memory) {
+            monitor = std::thread([&] {
+                std::unique_lock<std::mutex> lock(monitor_mutex);
+                while (!joined) {
+                    MEMORYSTATUSEX state{};
+                    state.dwLength = sizeof(state);
+                    if (GlobalMemoryStatusEx(&state)) {
+                        ++samples_taken;
+                        min_available = std::min(min_available, uint64_t(state.ullAvailPhys));
+                    }
+                    monitor_changed.wait_for(lock, std::chrono::milliseconds(25), [&] { return joined; });
+                }
+            });
+        }
+#endif
         const auto worker = [&](size_t lane) {
             {
                 std::unique_lock<std::mutex> lock(start_mutex);
@@ -276,8 +317,28 @@ inline int run(int argc, char ** argv) {
         }
         started.notify_all();
         for (auto & thread : threads) thread.join();
+        const auto wall_ns = ns(origin);
+#ifdef _WIN32
+        if (monitor.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(monitor_mutex);
+                joined = true;
+            }
+            monitor_changed.notify_all();
+            monitor.join();
+        }
+        if (measured) {
+            const auto after = memory_snapshot();
+            memory_diagnostic = {{"before", before}, {"after", after}, {"sample_count", samples_taken},
+                {"min_available_physical_bytes", samples_taken ? json(min_available) : json(nullptr)}};
+            if (before.contains("page_faults") && after.contains("page_faults")) {
+                memory_diagnostic["page_fault_delta"] =
+                    uint32_t(after["page_faults"].get<uint32_t>() - before["page_faults"].get<uint32_t>());
+            }
+        }
+#endif
         if (failure) std::rethrow_exception(failure);
-        return std::make_pair(ns(origin), peak.load());
+        return std::make_pair(wall_ns, peak.load());
     };
     const auto warmup_ns = warmup ? execute(warmup, false).first : 0;
 #ifdef _WIN32
@@ -307,6 +368,7 @@ inline int run(int argc, char ** argv) {
     std::vector<uint64_t> service, latency, queue, api, copy, mutex_wait;
     json detail = json::array();
     size_t pending = 0;
+    uint64_t total_service_ns = 0;
     for (size_t i = 0; i < samples.size(); ++i) {
         const auto & m = samples[i];
         service.push_back(m.service); latency.push_back(m.end_to_end); queue.push_back(m.queue);
@@ -314,6 +376,7 @@ inline int run(int argc, char ** argv) {
         if (mode == "mapping") copy.push_back(m.copy);
         if (mode == "shared") mutex_wait.push_back(m.mutex_wait);
         pending += m.pending;
+        total_service_ns += m.service;
         if (i < detail_limit) detail.push_back({{"index", i}, {"phase", requests[i].phase}, {"size", requests[i].size},
             {"service_ns", m.service}, {"latency_ns", m.end_to_end}, {"queue_ns", m.queue},
             {"started_ns", m.started}, {"finished_ns", m.finished},
@@ -346,6 +409,16 @@ inline int run(int argc, char ** argv) {
         {"cpu", cpu}, {"process_memory", stage_performance::process_memory()}, {"detail_limit", detail_limit},
         {"detail_dropped", detail_limit ? samples.size() - detail.size() : 0}, {"detail", std::move(detail)}};
     report["process_io"] = process_io;
+    report["system_memory"] = memory_diagnostic;
+    report["memory_sampling_requested"] = sample_memory;
+    report["effective_service_concurrency"] = double(total_service_ns) / wall;
+#ifdef _WIN32
+    if (!cpu.is_null()) {
+        const auto cpu_total = cpu["user_ns"].get<uint64_t>() + cpu["kernel_ns"].get<uint64_t>();
+        report["cpu_ns_per_request"] = double(cpu_total) / requests.size();
+        report["cpu_ns_per_byte"] = double(cpu_total) / bytes;
+    }
+#endif
     report["sample_metadata_bytes"] = samples.capacity() * sizeof(measurement);
     report["file_handles"] = paths.size() * (mode == "independent" ? lanes : 1);
     report["reference_file_handles"] = reference.size() * paths.size();
