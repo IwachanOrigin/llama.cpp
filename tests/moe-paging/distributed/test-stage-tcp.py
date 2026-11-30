@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 import csv
 import json
+import os
 import runpy
 import shutil
 from concurrent.futures import ThreadPoolExecutor
@@ -54,9 +55,9 @@ def command(exe, role, model, port, io, target, label, fault=None):
     return args if fault is None else args + [fault]
 
 
-def run(args, log, expected=0):
+def run(args, log, expected=0, env=None):
     with log.open("wb") as out:
-        result = subprocess.run(args, stdout=out, stderr=subprocess.STDOUT, timeout=25)
+        result = subprocess.run(args, stdout=out, stderr=subprocess.STDOUT, timeout=25, env=env)
     text = log.read_text(errors="replace")
     verify(result.returncode == expected, f"{args[1]} exited {result.returncode}\n{text[-4000:]}")
     return text
@@ -621,11 +622,38 @@ def transport_boundary(exe, root):
     verify(outputs[0] == outputs[1], "wire bytes differ with coalescing")
 
 
+def reader_equivalence(exe, model, root, label):
+    root.mkdir()
+    modes = ("sync", "overlapped-1", "overlapped-2", "overlapped-4") if sys.platform == "win32" else ("sync",)
+    flags = ["--pager-policy", "tinylfu", "--pager-budget-mib", "2", "--perf-details"]
+    for mode in modes:
+        prefix = root / mode
+        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_READER_STATS": "1"}
+        log = run(command(exe, "baseline", model, 0, "mmap", prefix, label) + flags, prefix.with_suffix(".log"), env=env)
+        if mode != "sync":
+            for suffix in (".boundary", ".logits", ".ffn_moe_topk-0", ".ffn_moe_topk-1"):
+                verify(prefix.with_suffix(suffix).read_bytes() == (root / ("sync" + suffix)).read_bytes(),
+                       f"{mode} changed {suffix}")
+            counts = re.search(r"Reader stats: demand=([1-9]\d*) prefetch=0 requested_bytes=(\d+) completed_bytes=(\d+) errors=0", log)
+            verify(counts and counts[2] == counts[3], f"{mode}: reader failed to complete all reads")
+            keys = ("cache_hits", "cache_misses", "cache_evictions", "disk_reads", "bytes_read")
+            reference_log = (root / "sync.log").read_text(errors="replace")
+            for key in keys:
+                pattern = rf"{key}=(\d+)"
+                verify(re.findall(pattern, log) == re.findall(pattern, reference_log), f"{mode} changed {key}")
+    bad = root / "invalid"
+    rejected = "overlapped-8" if sys.platform == "win32" else "overlapped-1"
+    log = run(command(exe, "baseline", model, 0, "mmap", bad, label), bad.with_suffix(".log"), expected=1,
+              env=os.environ | {"LLAMA_EXPERT_READER": rejected})
+    verify(("must be sync" if sys.platform == "win32" else "requires Windows") in log, "invalid Reader config accepted")
+
+
 def main(exe, single, split, logs=None):
     def test(root):
         transport_boundary(exe, root)
         for index, model in enumerate(map(Path, (single, split))):
             label = identity(model)
+            reader_equivalence(exe, model, root / f"reader-{index}", label)
             for io in ("mmap", "buffered"):
                 path = root / f"layout-{index}-{io}"
                 path.mkdir()

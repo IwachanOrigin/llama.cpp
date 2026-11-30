@@ -16,7 +16,14 @@
 #include <vector>
 
 #if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <malloc.h>
+#include <windows.h>
+#include <winioctl.h>
+#include <future>
 #endif
 
 static constexpr size_t test_file_size = LLAMA_DIRECT_IO_BUFFER_SIZE + 3*1024*1024 + 1;
@@ -218,6 +225,90 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
     }
 }
 
+#if defined(_WIN32)
+static void check_overlapped(testing & t, const std::filesystem::path & path) {
+    temporary_file sparse;
+    constexpr uint64_t high_offset = (uint64_t(1) << 32) + 123;
+    const HANDLE file = CreateFileW(sparse.path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot create sparse fixture");
+    DWORD transferred = 0;
+    const bool marked = DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &transferred, nullptr);
+    constexpr char marker[] = "64-bit Expert offset";
+    LARGE_INTEGER position{};
+    position.QuadPart = high_offset;
+    const bool written = marked && SetFilePointerEx(file, position, nullptr, FILE_BEGIN) &&
+        WriteFile(file, marker, sizeof(marker), &transferred, nullptr) && transferred == sizeof(marker);
+    CloseHandle(file);
+    if (!marked) {
+        t.skip("fixture filesystem does not support sparse files");
+        return;
+    }
+    if (!written) throw std::runtime_error("cannot write sparse fixture");
+    llama_files files;
+    files.push_back(std::make_unique<llama_file>(path.string().c_str(), "rb"));
+    files.push_back(std::make_unique<llama_file>(sparse.path.string().c_str(), "rb"));
+    for (unsigned lanes : {1u, 2u, 4u}) {
+        llama_overlapped_reader reader(files, lanes, true);
+        std::vector<std::future<bool>> jobs;
+        for (size_t i = 0; i < 8; ++i) {
+            jobs.emplace_back(std::async(std::launch::async, [&, i] {
+                std::vector<uint8_t> data(test_io_size);
+                reader.read(0, i * 12345, data.data(), data.size(), i % 2, nullptr);
+                return matches(data.data(), i * 12345, data.size());
+            }));
+        }
+        for (auto & job : jobs) t.assert_true("parallel exact read matches source", job.get());
+        char expected[sizeof(marker)], actual[sizeof(marker)];
+        files[1]->read_exact_at(high_offset, expected, sizeof(expected));
+        reader.read(1, high_offset, actual, sizeof(actual), false, nullptr);
+        t.assert_true("second shard matches sync above 4 GiB", std::equal(std::begin(expected), std::end(expected), actual));
+        const auto rejects = [&](size_t shard, uint64_t offset, size_t bytes) {
+            try {
+                reader.read(shard, offset, actual, bytes, false, nullptr);
+                return false;
+            } catch (const std::runtime_error &) {
+                return true;
+            }
+        };
+        t.assert_true("EOF rejected", rejects(1, high_offset + sizeof(marker), 1));
+        t.assert_true("out-of-range shard rejected", rejects(2, 0, 1));
+        t.assert_true("out-of-range offset rejected", rejects(0, UINT64_MAX, 1));
+        t.assert_true("cross-EOF read rejected", rejects(1, high_offset, sizeof(marker) + 1));
+        reader.stop();
+        t.assert_true("stopped reader rejects valid work", rejects(1, high_offset, 1));
+        const auto stats = reader.stats();
+        t.assert_equal(uint64_t(9), stats.immediate + stats.pending);
+        t.assert_equal(uint64_t(5), stats.errors);
+        t.assert_equal(uint64_t(4), stats.prefetch);
+        t.assert_equal(uint64_t(8 * test_io_size + sizeof(marker)), stats.completed_bytes);
+        t.assert_true("pending requests bounded by lanes", stats.peak_in_flight <= lanes);
+    }
+    llama_overlapped_reader reader(files, 1, false);
+    // Preserve the Reader's original range snapshot while shortening the actual file.
+    const HANDLE writer = CreateFileW(sparse.path.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (writer == INVALID_HANDLE_VALUE) {
+        t.skip("filesystem denied concurrent fixture truncation");
+        return;
+    }
+    position.QuadPart = high_offset + 1;
+    const bool truncated = SetFilePointerEx(writer, position, nullptr, FILE_BEGIN) && SetEndOfFile(writer);
+    CloseHandle(writer);
+    if (!truncated) throw std::runtime_error("cannot truncate sparse fixture");
+    char data[sizeof(marker)];
+    for (const uint64_t offset : {high_offset, high_offset + 1}) {
+        bool rejected = false;
+        try {
+            reader.read(1, offset, data, 2, false, nullptr);
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        t.assert_true("OS short read or EOF rejected after range validation", rejected);
+    }
+    t.assert_equal(uint64_t(2), reader.stats().errors);
+}
+#endif
+
 int main() {
     testing t;
     temporary_file test_file;
@@ -228,5 +319,8 @@ int main() {
     t.test("llama_file.direct", [&] (testing & t) { check_file(t, test_file.path, true); });
     t.test("llama_file.direct_fallback", [&] (testing & t) { check_direct_io_fallback(t, test_file.path); });
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
+#ifdef _WIN32
+    t.test("llama_file.overlapped", [&] (testing & t) { check_overlapped(t, test_file.path); });
+#endif
     return t.summary();
 }

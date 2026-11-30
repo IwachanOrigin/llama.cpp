@@ -9,6 +9,7 @@ import statistics
 
 def summarize(paths):
     trials = defaultdict(list)
+    timing_anomalies = []
     comparison = None
     for path in paths:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -19,7 +20,8 @@ def summarize(paths):
             raise ValueError(f"{path}: expected successful, unverified performance measurement")
         key = tuple(data.get(k) for k in ("manifest_sha256", "requests", "requested_bytes", "cache_state",
                                          "warmup_requests", "workload", "revision", "os", "binary_arch",
-                                         "windows_native_architecture", "windows_native_machine", "timeout_ms", "memory_sampling_requested"))
+                                         "windows_native_architecture", "windows_native_machine", "timeout_ms", "memory_sampling_requested",
+                                         "paced_timing_version"))
         if comparison is not None and key != comparison:
             raise ValueError(f"{path}: incompatible trace, request count or execution conditions")
         comparison = key
@@ -28,10 +30,43 @@ def summarize(paths):
                      latency_p95=data["latency_ns"]["p95"],
                      peak_ws=data.get("process_memory", {}).get("peak_working_set_bytes"),
                      private_commit=data.get("process_memory", {}).get("private_commit_bytes"))
+        if data.get("paced_timing_version") == 2:
+            for sample in data.get("detail", []):
+                scheduled, enqueued, started, finished = (sample[k] for k in
+                    ("scheduled_ns", "enqueued_ns", "started_ns", "finished_ns"))
+                if (not 0 <= scheduled <= enqueued <= started <= finished <= data["wall_ns"] or
+                        sample["issuance_delay_ns"] != enqueued - scheduled or
+                        sample["queue_ns"] != started - enqueued or sample["service_ns"] != finished - started or
+                        sample["latency_ns"] != finished - scheduled):
+                    raise ValueError(f"{path}: inconsistent Paced timestamps for request {sample['index']}")
+        for field in ("service_ns", "latency_ns", "queue_ns", "issuance_delay_ns"):
+            distribution = data.get(field)
+            if distribution is None:
+                if data.get("paced_timing_version") == 2:
+                    raise ValueError(f"{path}: missing {field}")
+                continue
+            if data.get("paced_timing_version") == 2 and not {"p50", "p95", "p99", "max"} <= distribution.keys():
+                raise ValueError(f"{path}: incomplete {field} timing distribution")
+            invalid = {k: v for k, v in distribution.items() if k != "stddev" and
+                       (not math.isfinite(v) or not 0 <= v <= data["wall_ns"])}
+            if invalid:
+                if data.get("paced_timing_version") == 2:
+                    raise ValueError(f"{path}: invalid corrected timing in {field}: {invalid}")
+                timing_anomalies.append(dict(path=str(path), metric=field, invalid=invalid, wall_ns=data["wall_ns"]))
+                if field == "service_ns":
+                    for key in ("p50", "p95", "p99"):
+                        stats[key] = None
+                if field == "latency_ns":
+                    stats["latency_p95"] = None
+                continue
+            for percentile in ("p50", "p95", "p99"):
+                if field != "service_ns" and percentile in distribution:
+                    stats[f"{field}_{percentile}"] = distribution[percentile]
         diagnostics = data.get("system_memory") or {}
         for key in ("min_available_physical_bytes", "page_fault_delta"):
             stats[key] = diagnostics.get(key)
-        for key in ("cpu_ns_per_request", "cpu_ns_per_byte", "effective_service_concurrency", "requests_per_second"):
+        for key in ("cpu_ns_per_request", "cpu_ns_per_byte", "effective_service_concurrency", "requests_per_second",
+                    "paced_enqueue_timestamp_groups", "paced_max_same_enqueue_timestamp"):
             stats[key] = data.get(key)
         cpu = data.get("cpu")
         if isinstance(cpu, dict):
@@ -52,7 +87,7 @@ def summarize(paths):
     for row in output:
         for key, mode in (("ratio_to_shared_1", ("shared", 1)), ("ratio_to_overlapped_2", ("overlapped", 2))):
             row[key] = row["throughput"]["median"] / benchmarks[mode] if mode in benchmarks else None
-    return {"conditions": comparison, "results": output}
+    return {"conditions": comparison, "results": output, "timing_anomalies": timing_anomalies}
 
 
 def summarize_repetitions(paths):
@@ -105,9 +140,19 @@ def markdown(result):
         if not r["trials"]:
             lines.append(f"| {r['mode']} | {r['readers']} | {trial_count} | - | - | - |")
             continue
-        us = " / ".join(f"{r[k]['median']/1000:.2f}" for k in ("p50", "p95", "p99"))
+        us = " / ".join(f"{r[k]['median']/1000:.2f}" if r[k] else "-" for k in ("p50", "p95", "p99"))
         ws = "-" if r["peak_ws"] is None else f"{r['peak_ws']['median']/1048576:.1f}"
         lines.append(f"| {r['mode']} | {r['readers']} | {trial_count} | {r['throughput']['median']:.1f} | {us} | {ws} |")
+    if any(r.get("issuance_delay_ns_p99") for r in result["results"]):
+        lines += ["", "| Mode | Readers | Issuance / Queue / End-to-end p99 (us) |", "|---|---:|---:|"]
+        for r in result["results"]:
+            if r.get("issuance_delay_ns_p99"):
+                us = " / ".join(f"{r[k]['median']/1000:.2f}" for k in
+                                ("issuance_delay_ns_p99", "queue_ns_p99", "latency_ns_p99"))
+                lines.append(f"| {r['mode']} | {r['readers']} | {us} |")
+    for anomaly in result["timing_anomalies"]:
+        lines.append(f"\n- Invalid legacy timing: {anomaly['path']} {anomaly['metric']} "
+                     f"{anomaly['invalid']} (wall_ns={anomaly['wall_ns']}). Distribution omitted.")
     return "\n".join(lines) + "\n"
 
 

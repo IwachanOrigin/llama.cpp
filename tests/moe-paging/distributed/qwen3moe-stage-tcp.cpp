@@ -1409,6 +1409,8 @@ int main(int argc, char ** argv) {
                         stage_performance::json(nullptr) : stage_performance::json(cfg.chat)},
                 {"max_new_tokens", cfg.role == "worker" ? stage_performance::json(nullptr) :
                         stage_performance::json(cfg.max_new_tokens)}};
+            const char * reader = std::getenv("LLAMA_EXPERT_READER");
+            perf->summary["expert_reader"] = reader ? reader : "sync";
         }
         if (cfg.expert_io_trace_limit) {
             cfg.expert_trace_limit = std::max(cfg.expert_trace_limit, cfg.expert_io_trace_limit);

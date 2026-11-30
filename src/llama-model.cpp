@@ -36,6 +36,7 @@
 #include <cfloat>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <functional>
@@ -1447,7 +1448,12 @@ struct llama_external_experts {
         }
 
         void read(int64_t expert, void * dst, size_t bytes, llama_file_read_sample * sample = nullptr) const {
-            owner->files.at(shard)->read_exact_at(offset + static_cast<size_t>(expert) * stride, dst, bytes, sample);
+            const size_t position = offset + static_cast<size_t>(expert) * stride;
+            if (owner->overlapped) {
+                owner->overlapped->read(shard, position, dst, bytes, llama_expert_cache::prefetch_reader_id() != 0, sample);
+            } else {
+                owner->files.at(shard)->read_exact_at(position, dst, bytes, sample);
+            }
         }
 
         void log_error(int64_t expert, const char * message) const {
@@ -1557,16 +1563,21 @@ struct llama_external_experts {
             sample.prefetch_id = llama_expert_cache::prefetch_reader_id();
         }
         try {
-            std::lock_guard<std::mutex> lock(owner.lru->shard_mutexes[source.shard]);
-            if (callback) {
-                sample.wait_ns = stamp() - sample.begin_ns;
+            if (owner.overlapped) {
+                source.read(key.expert_id, dst, bytes, callback ? &sample.file : nullptr);
+            } else {
+                std::lock_guard<std::mutex> lock(owner.lru->shard_mutexes[source.shard]);
+                if (callback) {
+                    sample.wait_ns = stamp() - sample.begin_ns;
+                }
+                source.read(key.expert_id, dst, bytes, callback ? &sample.file : nullptr);
             }
-            source.read(key.expert_id, dst, bytes, callback ? &sample.file : nullptr);
             sample.success = true;
         } catch (const std::exception & e) {
             source.log_error(key.expert_id, e.what());
         }
         if (callback) {
+            if (owner.overlapped) sample.wait_ns = sample.file.reader_queue_ns;
             sample.end_ns = stamp();
             callback(owner.io_trace_context, sample);
         }
@@ -1581,12 +1592,26 @@ struct llama_external_experts {
     }
 
     void prepare(size_t budget, size_t max_slice, size_t count, const llama_files & shards, bool no_alloc, bool tinylfu, bool prefetch) {
+        const char * reader_option = std::getenv("LLAMA_EXPERT_READER");
+        const std::string reader = reader_option ? reader_option : "sync";
+        unsigned lanes = 0;
+        if (reader == "overlapped-1") lanes = 1;
+        else if (reader == "overlapped-2") lanes = 2;
+        else if (reader == "overlapped-4") lanes = 4;
+        else if (reader != "sync") {
+            throw std::invalid_argument("LLAMA_EXPERT_READER must be sync, overlapped-1, overlapped-2 or overlapped-4");
+        }
+        const char * timing_option = std::getenv("LLAMA_EXPERT_READER_STATS");
+        const bool timing = timing_option && std::strcmp(timing_option, "1") == 0;
         size_t overhead = sizeof(*this);
         account(overhead, 1, sizeof(ggml_backend_buffer));
         account(overhead, count, sizeof(tensor_source));
         account(overhead, shards.capacity(), sizeof(llama_files::value_type));
         for (const auto & file : shards) {
             account(overhead, 1, file->retained_bytes());
+        }
+        if (lanes) {
+            account(overhead, 1, llama_overlapped_reader::retained_bytes(shards.size(), lanes));
         }
         max_expert_bytes = max_slice;
         lru_overhead = overhead;
@@ -1614,6 +1639,9 @@ struct llama_external_experts {
         source_count = count;
         sources = std::make_unique<tensor_source[]>(count);
         if (!no_alloc) {
+            if (lanes) {
+                overlapped = std::make_unique<llama_overlapped_reader>(shards, lanes, timing);
+            }
             if (budget) {
                 lru = std::make_unique<lru_state>();
                 lru->shard_mutexes = std::make_unique<std::mutex[]>(shards.size());
@@ -1626,6 +1654,7 @@ struct llama_external_experts {
         }
         LLAMA_LOG_INFO("external Expert pager: mode=%s slots=%zu budget_bytes=%zu peak_allocated_bytes=%zu\n",
             budget ? (tinylfu ? "tinylfu" : "lru") : "single", slots, budget, allocated_bytes);
+        LLAMA_LOG_INFO("external Expert Reader: mode=%s lanes=%u timing=%d\n", reader.c_str(), lanes, timing);
     }
 
     ~llama_external_experts() {
@@ -1642,8 +1671,21 @@ struct llama_external_experts {
             " lease_wait_ns=%" PRIu64 " peak_allocated_bytes=%zu\n",
             stats.cache_hits, stats.cache_misses, stats.cache_evictions, stats.disk_reads, stats.bytes_read,
             stats.io_wait_ns, stats.cache_wait_ns, stats.capacity_wait_ns, lru ? lru->lease_wait_ns : 0, allocated_bytes);
+        if (overlapped) {
+            overlapped->stop();
+        }
         if (lru) {
             lru->cache.reset(); // Join before destroying shard locks, sources or files.
+        }
+        if (overlapped) {
+            const auto s = overlapped->stats();
+            LLAMA_LOG_INFO("external Expert Reader stats: demand=%" PRIu64 " prefetch=%" PRIu64
+                " requested_bytes=%" PRIu64 " completed_bytes=%" PRIu64 " errors=%" PRIu64
+                " immediate=%" PRIu64 " pending=%" PRIu64 " cancellations=%" PRIu64
+                " queue_ns=%" PRIu64 " service_ns=%" PRIu64 " span_ns=%" PRIu64
+                " peak_observed_pending=%u buffer_bytes=0\n", s.demand, s.prefetch, s.requested_bytes,
+                s.completed_bytes, s.errors, s.immediate, s.pending, s.cancellations,
+                s.queue_ns, s.service_ns, s.wall_ns, s.peak_in_flight);
         }
     }
 
@@ -1661,6 +1703,7 @@ struct llama_external_experts {
     llama_expert_cache::statistics legacy;
     std::vector<uint8_t> slot;
     std::unique_ptr<tensor_source[]> sources;
+    std::unique_ptr<llama_overlapped_reader> overlapped;
     std::unique_ptr<lru_state> lru;
 };
 

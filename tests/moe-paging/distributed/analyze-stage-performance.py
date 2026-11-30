@@ -13,6 +13,7 @@ def load(path, role):
         raise ValueError(f"{path}: expected successful schema-v1 {role} metrics")
     data.setdefault("expert_prefetch_depth", 0)
     data.setdefault("pager_policy", "lru")  # Older Stage binaries use Global LRU.
+    data.setdefault("expert_reader", "sync")
     suffix = ".metrics.json"
     if not path.name.endswith(suffix):
         raise ValueError(f"{path}: expected a .metrics.json filename")
@@ -43,7 +44,7 @@ def compare(paths):
     base, front, back = values
     shared = ("revision", "version", "model_identity", "identity_source", "context",
               "effective_context", "batch", "threads", "pager_budget_mib", "pager_policy", "expert_prefetch_depth", "io",
-              "hidden", "vocab", "split", "layers", "cache_state_label")
+              "hidden", "vocab", "split", "layers", "cache_state_label", "expert_reader")
     for key in shared:
         if any(item[key] != base[key] for item in values):
             raise ValueError(f"run condition differs: {key}")
@@ -169,7 +170,8 @@ def main():
             if any(values[index].get("transport") != results[0][0][index].get("transport") for index in (1, 2)):
                 raise ValueError("repetition differs: per-role transport settings")
             for key in ("prompt_token_sha256", "model_identity", "revision", "context", "batch", "threads",
-                        "pager_budget_mib", "pager_policy", "expert_prefetch_depth", "io", "max_new_tokens", "cache_state_label"):
+                        "pager_budget_mib", "pager_policy", "expert_prefetch_depth", "io", "max_new_tokens", "cache_state_label",
+                        "expert_reader"):
                 if values[0][key] != reference[key]:
                     raise ValueError(f"repetition differs: {key}")
         if len(results) > 1:

@@ -168,6 +168,13 @@ struct stage_performance {
             }
         }
         if (!summary.contains("process_memory")) summary["process_memory"] = process_memory();
+#ifdef _WIN32
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+            const auto ns = [](FILETIME time) { return ((uint64_t(time.dwHighDateTime) << 32) | time.dwLowDateTime) * 100; };
+            summary["process_cpu_lifetime_ns"] = {{"user", ns(user)}, {"kernel", ns(kernel)}};
+        }
+#endif
         std::ofstream csv(std::filesystem::u8path(prefix + ".perf.csv"), std::ios::binary);
         csv.exceptions(std::ios::badbit | std::ios::failbit);
         csv << std::setprecision(9);

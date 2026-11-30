@@ -11,6 +11,8 @@
 #include <cerrno>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -702,6 +704,199 @@ void llama_file::read_exact_at(size_t offset, void * ptr, size_t len, llama_file
 }
 size_t llama_file::retained_bytes() const {
     return sizeof(*this) + sizeof(impl) + pimpl->fname.capacity() + 1;
+}
+
+struct llama_overlapped_reader::impl {
+#ifdef _WIN32
+    using clock = std::chrono::steady_clock;
+    struct handle {
+        HANDLE value = nullptr;
+        ~handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+    };
+    struct shard {
+        handle file;
+        uint64_t size = 0;
+    };
+    struct lane {
+        handle event;
+        bool busy = false;
+    };
+    std::unique_ptr<shard[]> files;
+    std::unique_ptr<lane[]> lanes;
+    size_t shard_count = 0;
+    unsigned lane_count = 0, in_flight = 0;
+    bool stopping = false, timing = false;
+    std::mutex mutex;
+    std::condition_variable available;
+    statistics counters;
+    clock::time_point first_submission{}, last_completion{};
+
+    static uint64_t ns(clock::time_point start, clock::time_point end = clock::now()) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+    }
+#endif
+};
+
+size_t llama_overlapped_reader::retained_bytes(size_t shards, unsigned lanes) {
+#ifdef _WIN32
+    if (lanes != 1 && lanes != 2 && lanes != 4) {
+        throw std::invalid_argument("Overlapped Expert Reader requires 1, 2 or 4 lanes");
+    }
+    const size_t fixed = sizeof(llama_overlapped_reader) + sizeof(impl) + lanes * sizeof(impl::lane);
+    if (shards > (SIZE_MAX - fixed) / sizeof(impl::shard)) {
+        throw std::overflow_error("Overlapped Expert Reader metadata size overflow");
+    }
+    return fixed + shards * sizeof(impl::shard);
+#else
+    (void) shards; (void) lanes;
+    throw std::invalid_argument("Overlapped Expert Reader requires Windows");
+#endif
+}
+
+llama_overlapped_reader::llama_overlapped_reader(const llama_files & files, unsigned lanes, bool timing) {
+    retained_bytes(files.size(), lanes);
+#ifdef _WIN32
+    state = std::make_unique<impl>();
+    state->shard_count = files.size();
+    state->lane_count = lanes;
+    state->timing = timing;
+    state->files = std::make_unique<impl::shard[]>(files.size());
+    state->lanes = std::make_unique<impl::lane[]>(lanes);
+    for (size_t i = 0; i < files.size(); ++i) {
+        auto & shard = state->files[i];
+        shard.file.value = ReOpenFile(files[i]->pimpl->fp_win32, GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_OVERLAPPED);
+        if (shard.file.value == INVALID_HANDLE_VALUE) {
+            throw std::runtime_error("cannot reopen Expert shard: " + llama_format_win_err(GetLastError()));
+        }
+        shard.size = files[i]->size();
+    }
+    for (unsigned i = 0; i < lanes; ++i) {
+        state->lanes[i].event.value = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!state->lanes[i].event.value) {
+            throw std::runtime_error("cannot create Expert Reader event: " + llama_format_win_err(GetLastError()));
+        }
+    }
+#else
+    (void) timing;
+#endif
+}
+
+llama_overlapped_reader::~llama_overlapped_reader() = default;
+
+void llama_overlapped_reader::stop() noexcept {
+#ifdef _WIN32
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->stopping = true;
+        for (size_t i = 0; i < state->shard_count; ++i) {
+            CancelIoEx(state->files[i].file.value, nullptr);
+        }
+    }
+    state->available.notify_all();
+#endif
+}
+
+llama_overlapped_reader::statistics llama_overlapped_reader::stats() const {
+#ifdef _WIN32
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto result = state->counters;
+    if (state->timing && state->last_completion >= state->first_submission) {
+        result.wall_ns = impl::ns(state->first_submission, state->last_completion);
+    }
+    return result;
+#else
+    return {};
+#endif
+}
+
+void llama_overlapped_reader::read(size_t shard, uint64_t offset, void * dst, size_t bytes, bool prefetch,
+                                  llama_file_read_sample * sample) {
+#ifdef _WIN32
+    auto & s = *state;
+    const bool timing = s.timing || sample;
+    const auto queued = timing ? impl::clock::now() : impl::clock::time_point{};
+    std::unique_lock<std::mutex> lock(s.mutex);
+    ++(prefetch ? s.counters.prefetch : s.counters.demand);
+    s.counters.requested_bytes += bytes;
+    if (shard >= s.shard_count || !dst || !bytes || bytes > MAXDWORD || offset > s.files[shard].size ||
+            bytes > s.files[shard].size - offset) {
+        ++s.counters.errors;
+        throw std::runtime_error("Overlapped Expert read range is outside the shard");
+    }
+    auto * const end = s.lanes.get() + s.lane_count;
+    auto * lane = end;
+    s.available.wait(lock, [&] {
+        lane = std::find_if(s.lanes.get(), end, [](const impl::lane & item) { return !item.busy; });
+        return s.stopping || lane != end;
+    });
+    if (s.stopping) {
+        ++s.counters.errors;
+        throw std::runtime_error("Overlapped Expert Reader stopped");
+    }
+    OVERLAPPED op{};
+    op.Offset = DWORD(offset);
+    op.OffsetHigh = DWORD(offset >> 32);
+    op.hEvent = lane->event.value;
+    if (!ResetEvent(op.hEvent)) {
+        ++s.counters.errors;
+        throw std::runtime_error("cannot reset Overlapped Expert Reader event");
+    }
+    lane->busy = true;
+    const HANDLE file = s.files[shard].file.value;
+    const auto started = timing ? impl::clock::now() : impl::clock::time_point{};
+    const auto queue_ns = timing ? impl::ns(queued, started) : 0;
+    if (s.timing && s.first_submission == impl::clock::time_point{}) s.first_submission = started;
+    DWORD completed = 0;
+    // Serialize submission with stop(), but wait outside the pool lock.
+    DWORD error = ReadFile(file, dst, DWORD(bytes), nullptr, &op) ? ERROR_SUCCESS : GetLastError();
+    const bool pending = error == ERROR_IO_PENDING;
+    if (pending) {
+        ++s.in_flight;
+        s.counters.peak_in_flight = std::max(s.counters.peak_in_flight, s.in_flight);
+    }
+    lock.unlock();
+    bool cancel_requested = false;
+    const DWORD wait_result = pending ? WaitForSingleObject(op.hEvent, 30000) : WAIT_OBJECT_0;
+    if (wait_result != WAIT_OBJECT_0) {
+        error = wait_result == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+        cancel_requested = true;
+        CancelIoEx(file, &op);
+        // The request can complete concurrently with cancellation. Always drain.
+        GetOverlappedResult(file, &op, &completed, TRUE);
+    } else if (pending || error == ERROR_SUCCESS) {
+        error = GetOverlappedResult(file, &op, &completed, TRUE) ? ERROR_SUCCESS : GetLastError();
+    }
+    const auto finished = timing ? impl::clock::now() : impl::clock::time_point{};
+    const auto service_ns = timing ? impl::ns(started, finished) : 0;
+    const bool success = error == ERROR_SUCCESS && completed == bytes;
+    lock.lock();
+    if (pending) --s.in_flight;
+    lane->busy = false;
+    s.counters.queue_ns += queue_ns;
+    s.counters.service_ns += service_ns;
+    s.last_completion = std::max(s.last_completion, finished);
+    s.counters.completed_bytes += completed;
+    if (!success) ++s.counters.errors;
+    if (cancel_requested || error == ERROR_OPERATION_ABORTED) ++s.counters.cancellations;
+    if (success) ++(pending ? s.counters.pending : s.counters.immediate);
+    lock.unlock();
+    s.available.notify_one();
+    if (sample) {
+        sample->read_api_ns = service_ns;
+        sample->read_api_calls = 1;
+        sample->read_api_bytes = completed;
+        sample->read_api_measured = true;
+        sample->reader_queue_ns = queue_ns;
+    }
+    if (!success) {
+        if (error == ERROR_SUCCESS) throw std::runtime_error("short Overlapped Expert read");
+        throw std::runtime_error("Overlapped Expert read failed: " + llama_format_win_err(error));
+    }
+#else
+    (void) shard; (void) offset; (void) dst; (void) bytes; (void) prefetch; (void) sample;
+    throw std::runtime_error("Overlapped Expert Reader requires Windows");
+#endif
 }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
 

@@ -12,6 +12,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 SCRIPTS = ("reader-bench-kit.py", "prepare-expert-reader-bench.py",
            "analyze-expert-reader-bench.py", "analyze-expert-io.py")
+STAGE_VALIDATION = ("run-stage-reader-validation.sh", "phase2b-12b2-overlapped-reader.md",
+                    "analyze-stage-performance.py", "analyze-expert-prefetch-latency.py",
+                    "simulate-pager-policies.py")
 MATRIX = (("shared", 1), ("independent", 2), ("overlapped", 1), ("overlapped", 2),
           ("overlapped", 4), ("overlapped", 8), ("mapping", 1), ("mapping", 2))
 LATENCY = (("shared", 1), ("independent", 1), ("overlapped", 1), ("mapping", 1))
@@ -59,6 +62,13 @@ def pack(args):
     paths.extend((HERE / name, Path("distributed") / name) for name in SCRIPTS)
     paths.append((HERE.parent / "analyze-expert-trace.py", Path("analyze-expert-trace.py")))
     metadata = {"version": 1, "revision": args.revision, "executable": f"bin/{exe.name}", "files": {}}
+    if args.stage_build_cache:
+        paths.extend((HERE / name, Path("distributed") / name) for name in STAGE_VALIDATION)
+        metadata["stage_validation"] = True
+        settings = args.stage_build_cache.read_text(encoding="utf-8").splitlines()
+        metadata["build"] = dict(
+            (line.split(":", 1)[0], line.split("=", 1)[1]) for line in settings
+            if re.match(r"^(?:CMAKE_(?:BUILD_TYPE|SYSTEM_PROCESSOR|CXX_COMPILER)|BUILD_SHARED_LIBS|GGML_(?:NATIVE|CPU|BACKEND_DL|AVX\w*|FMA|F16C|SSE\w*|OPENMP)):[^=]+=", line))
     for source, relative in paths:
         dest = target / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -78,6 +88,8 @@ def preflight(root, exe=None):
         kit = json.loads(manifest.read_text(encoding="utf-8"))
         if kit["version"] != 1:
             raise ValueError("unsupported kit manifest")
+        if kit.get("stage_validation") and any(f"distributed/{name}" not in kit["files"] for name in STAGE_VALIDATION):
+            raise ValueError("incomplete Stage validation manifest")
         for name, expected in kit["files"].items():
             path = (root / name).resolve()
             if not path.is_relative_to(root) or not path.is_file() or sha(path) != expected:
@@ -132,6 +144,8 @@ def run(args):
         result = out / (prefix + ".result.json")
         cmd = [str(exe), "reader-bench", str(manifest), reader, str(count), mode, str(limit), str(warmup),
                cache, "measure", str(result), "30000"]
+        if args.detail_limit:
+            cmd.append(str(args.detail_limit))
         record = {"trial_version": 1, "host": args.host, "role": role, "sequence": sequence, "trial": trial,
                   "mode": reader, "readers": count, "workload": mode, "cache_state": cache,
                   "manifest_sha256": workload_hash, "executable_sha256": binary,
@@ -169,6 +183,7 @@ def main():
     build.add_argument("--objdump", default="objdump")
     build.add_argument("--revision", required=True)
     build.add_argument("--output", type=Path, required=True)
+    build.add_argument("--stage-build-cache", type=Path, help="package Stage validation files and relevant CMake cache settings")
     build.set_defaults(handler=pack)
     test = commands.add_parser("preflight")
     test.add_argument("--exe", type=Path)
@@ -183,6 +198,7 @@ def main():
     runner.add_argument("--suite", choices=("screen", "latency", "paced"), required=True)
     runner.add_argument("--repeat", type=int, default=5)
     runner.add_argument("--limit", type=int)
+    runner.add_argument("--detail-limit", type=int, choices=range(0, 200001), metavar="0..200000", default=0)
     runner.add_argument("--timeout", type=int, default=1200)
     runner.add_argument("--sample-memory", action="store_true")
     runner.set_defaults(handler=run)

@@ -7,6 +7,7 @@ struct llama_file_read_sample {
     uint64_t read_api_calls = 0;
     uint64_t read_api_bytes = 0;
     bool read_api_measured = false;
+    uint64_t reader_queue_ns = 0;
 };
 
 #include <cstdint>
@@ -51,8 +52,29 @@ struct llama_file {
     size_t read_alignment() const;
     bool has_direct_io() const;
 private:
+    friend class llama_overlapped_reader;
     struct impl;
     std::unique_ptr<impl> pimpl;
+};
+
+// Expert-only positional reads. Returning (including on failure) relinquishes all OS access to dst.
+class llama_overlapped_reader {
+public:
+    struct statistics {
+        uint64_t demand = 0, prefetch = 0, requested_bytes = 0, completed_bytes = 0;
+        uint64_t immediate = 0, pending = 0, errors = 0, cancellations = 0;
+        uint64_t queue_ns = 0, service_ns = 0, wall_ns = 0;
+        unsigned peak_in_flight = 0;
+    };
+    llama_overlapped_reader(const llama_files & files, unsigned lanes, bool timing);
+    ~llama_overlapped_reader();
+    static size_t retained_bytes(size_t shards, unsigned lanes);
+    void read(size_t shard, uint64_t offset, void * dst, size_t bytes, bool prefetch, llama_file_read_sample * sample);
+    void stop() noexcept;
+    statistics stats() const;
+private:
+    struct impl;
+    std::unique_ptr<impl> state;
 };
 
 struct llama_mmap {

@@ -6,7 +6,43 @@ The supplied Intel first pass (3f51f63bc) reported eight successful verify cases
 ## Protocol
 Screen uses all requests and uncontrolled cache. Latency uses a 1,024-request prefix repeated once before measurement. Paced replays the observed provider-start schedule for Shared 1 and Overlapped 1/2. It does not model live Demand priority. The runner uses five distinct processes per setting by default and rotates case order. Limits and repeat count are configurable. Each attempt writes command, status, exit code when available, log and result reference. A failed trial is kept and causes nonzero exit after the series. Retry with a fresh output path.
 
-Service, queue and end-to-end keep their 12B0 boundaries. Effective service concurrency is summed service time divided by wall time, including waiting inside service. Process CPU includes user and kernel mode. Use separate --sample-memory runs to collect the minimum of 25 ms available-memory samples. Windows page-fault delta includes soft and hard faults. Peak WS is process lifetime, and differs from private commit. Reboot or cache flush is unnecessary. Uncontrolled does not mean cold.
+Screen and Latency keep their 12B0 timing boundaries. Paced timing version 2 is described below. Effective service concurrency is summed service time divided by wall time, including waiting inside service. Process CPU includes user and kernel mode. Use separate --sample-memory runs to collect the minimum of 25 ms available-memory samples. Windows page-fault delta includes soft and hard faults. Peak WS is process lifetime, and differs from private commit. Reboot or cache flush is unnecessary. Uncontrolled does not mean cold.
+
+## Phase 2B-12B1a Paced correction
+
+The original Paced worker claimed a request and slept until its scheduled time. It subtracted that deadline from service start and stored the signed result as an unsigned duration. An early return could wrap a negative interval. The supplied maximum corresponds to -145,300 ns modulo 2^64. Even when positive, this interval combined the time to issue the request and any delay caused by all lanes being busy. The old JSON lacks an enqueue timestamp, so the two components cannot be recovered. The analyzer reports out-of-bounds legacy distributions in JSON and Markdown and retains unaffected metrics. Keep the old Paced data separate.
+
+The benchmark thread now publishes due requests into a FIFO independently of Reader lane availability, using a condition variable and rechecking the steady-clock deadline. Requests with equal deadlines or several deadlines elapsed by the time the publisher runs can be released together. There is no spin loop or system timer change. Relative timestamps use the trial start as origin. For each request:
+
+- `issuance_delay_ns` is actual enqueue minus scheduled time. It includes wait overshoot, scheduler delay and publisher overhead.
+- `queue_ns` is service start minus actual enqueue. It includes lane availability, worker wake-up and queue dispatch.
+- `service_ns` is completion minus service start. Shared Reader mutex wait remains inside service.
+- `latency_ns` is completion minus scheduled time. It equals the sum of the three intervals per request. Percentiles of the intervals cannot be added.
+
+The measured period includes the scheduled gaps and ends after the last worker joins. `paced_max_same_enqueue_timestamp` helps diagnose batched release. Use the detailed timestamps to compare deadline spacing with actual enqueue spacing. A large issuance delay indicates a publisher-side delay. The timing alone does not identify Windows timer resolution versus scheduler contention. The reported Intel legacy service p99 of 0.5–1.3 ms and end-to-end p99 of about 14–16 ms do not identify that split.
+
+Repeat only Paced with the 12B1a kit and the original model and L1 traces. Run from the kit root on each physical PC in UCRT64 Bash. Set the matching host name and keep the previous results:
+
+~~~bash
+python distributed/reader-bench-kit.py preflight || exit
+HOST=PC-A  # PC-B on the Worker machine
+MODEL=$(cygpath -aw /c/work/models/qwen3-30b-a3b/Qwen3-30B-A3B-Q4_K_M.gguf)
+TRACE=$(cygpath -aw /c/moe-stage-test/phase2b12a-wired/L1)
+OUT=$(cygpath -aw "/c/moe-stage-test/phase2b12b1a-paced/${HOST}-paced-01")
+python distributed/reader-bench-kit.py run --host "$HOST" --model "$MODEL" \
+  --trace "$TRACE" --out "$OUT" --suite paced --repeat 5 --detail-limit 1024
+~~~
+
+PC-B still needs the matching Coordinator metrics and CSV in the source trace directory. Expect 15 trials per PC. Collect both output directories and summarize them together. Check hashes, byte counts, timestamp ordering, issuance/queue/service/latency p99, enqueue batching and effective concurrency. Keep retries in a fresh directory.
+
+~~~bash
+python distributed/analyze-expert-reader-bench.py --repetitions \
+  /c/moe-stage-test/phase2b12b1a-paced/*/*.trial.json --output paced-summary.json
+python -m zipfile -c phase2b12b1a-paced.zip /c/moe-stage-test/phase2b12b1a-paced paced-summary.json paced-summary.md
+python -m zipfile -t phase2b12b1a-paced.zip
+~~~
+
+Keep Overlapped 2 as the provisional integration candidate and 4 as a selectable comparison. The supplied Intel Screen median for Overlapped 4 was 14,843/13,667 MiB/s versus 11,604/10,298 for 2 on PC-A/B. Overlapped 8 raised PC-A throughput but reduced PC-B throughput versus 4 and increased CPU cost and service p99. The legacy Overlapped 2 Paced effective concurrency of 0.349/0.609 is specific to the old replay. Wait for corrected Intel measurements before implementing Pager integration. Final Reader choice requires inference measurements.
 
 ## Build and distribute
 Run in PC-A UCRT64 with Windows-native Python 3.11 or newer. No existing deployment directory is reused.

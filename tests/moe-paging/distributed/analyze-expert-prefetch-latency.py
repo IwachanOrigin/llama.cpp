@@ -146,11 +146,12 @@ def analyze(folder, role, gguf):
             groups.append(group)
     subsets = defaultdict(lambda: defaultdict(list))
     service = defaultdict(list)
+    reader_wait = "shard_mutex" if metrics.get("expert_reader", "sync") == "sync" else "reader_lane_queue"
     for row in reads:
         service[row[5]].append(row[8] - row[6])
         subsets[f"reader_slice/{row[5]}"]["provider_service"].append(row[8] - row[6])
         subsets["all_reader"]["provider_service"].append(row[8] - row[6])
-        subsets["all_reader"]["shard_mutex"].append(row[7])
+        subsets["all_reader"][reader_wait].append(row[7])
         if row[11] is not None:
             subsets["all_reader"]["file_api"].append(row[11])
     timing = path(".prefetch-timing.jsonl")
