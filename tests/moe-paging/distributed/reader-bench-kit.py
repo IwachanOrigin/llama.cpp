@@ -15,6 +15,7 @@ SCRIPTS = ("reader-bench-kit.py", "prepare-expert-reader-bench.py",
 STAGE_VALIDATION = ("run-stage-reader-validation.sh", "phase2b-12b2-overlapped-reader.md",
                     "phase2b-12b3a-request-concurrency.md",
                     "phase2b-12b3b-bounded-prefetch.md",
+                    "phase2b-12b3c-intel-build.md", "phase2b-12b3c-intel-runs.md",
                     "analyze-stage-performance.py", "analyze-expert-prefetch-latency.py",
                     "simulate-pager-policies.py")
 MATRIX = (("shared", 1), ("independent", 2), ("overlapped", 1), ("overlapped", 2),

@@ -359,10 +359,14 @@ void llama_expert_cache::finish_prefetch(const void * scope) {
     if (!pending) return;
     measure_prefetch();
     changed.notify_all();
-    changed.wait(lock, [&] {
+    const auto finished = [&] {
         return std::none_of(pending, pending + prefetch_slots,
             [=](const prefetch_state & job) { return job.scope == scope; });
-    });
+    };
+    if (!finished()) {
+        ++pending->stats.scope_finish_waits;
+        changed.wait(lock, finished);
+    }
 }
 
 void llama_expert_cache::measure_prefetch() {

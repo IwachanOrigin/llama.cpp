@@ -473,7 +473,14 @@ void test_prefetch_window(file_source & files) {
     }
     auto follower = std::async(std::launch::async, [&] { return c.acquire(first, expert_bytes, &scope_a); });
     wait_for_waiters(c, 1);
+    auto finishing = std::async(std::launch::async, [&] { c.finish_prefetch(&scope_a); });
+    const auto finish_deadline = std::chrono::steady_clock::now() + timeout;
+    while (!c.prefetch_stats().scope_finish_waits) {
+        GGML_ASSERT(std::chrono::steady_clock::now() < finish_deadline);
+        std::this_thread::yield();
+    }
     files.resume(0);
+    get(finishing);
     auto a = get(owner), b = get(follower);
     verify(a, first);
     verify(b, first);

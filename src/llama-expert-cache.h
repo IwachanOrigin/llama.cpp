@@ -43,7 +43,7 @@ public:
         uint64_t overlap_ns = 0;
         size_t payload_bytes = 0, management_bytes = 0, in_use = 0, peak_in_use = 0;
         size_t staging_slots = 0, peak_queued = 0, peak_reading = 0, peak_ready = 0;
-        uint64_t promotions = 0;
+        uint64_t promotions = 0, scope_finish_waits = 0;
     };
 
     struct statistics {

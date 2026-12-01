@@ -338,7 +338,7 @@ def generation(exe, model, root, label):
                "Expert I/O trace cap was not enforced")
     verify(limited.with_suffix(".generated_tokens").read_bytes() == a, "truncation changed generation")
     tinylfu = root / "trace-tinylfu"
-    single_window = os.environ | {"LLAMA_EXPERT_PREFETCH_WINDOW": "1"}
+    single_window = os.environ | {"LLAMA_EXPERT_PREFETCH_WINDOW": "1", "LLAMA_EXPERT_PREFETCH_EARLY": "0"}
     run(command(exe, "baseline", model, 0, "mmap", tinylfu, label) + options +
         ["--pager-policy", "tinylfu", "--pager-budget-mib", "2", "--expert-io-trace-limit", "10000",
          "--expert-prefetch-depth", "1", "--perf-details"],
@@ -629,7 +629,8 @@ def reader_equivalence(exe, model, root, label):
     flags = ["--pager-policy", "tinylfu", "--pager-budget-mib", "2", "--perf-details"]
     for mode in modes:
         prefix = root / mode
-        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_READER_STATS": "1", "LLAMA_EXPERT_PREFETCH_WINDOW": "1"}
+        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_READER_STATS": "1",
+                            "LLAMA_EXPERT_PREFETCH_WINDOW": "1", "LLAMA_EXPERT_PREFETCH_EARLY": "0"}
         log = run(command(exe, "baseline", model, 0, "mmap", prefix, label) + flags, prefix.with_suffix(".log"), env=env)
         if mode != "sync":
             for suffix in (".boundary", ".logits", ".ffn_moe_topk-0", ".ffn_moe_topk-1"):
@@ -650,18 +651,22 @@ def reader_equivalence(exe, model, root, label):
     if sys.platform != "win32":
         return
     options = ["--pager-policy", "tinylfu", "--pager-budget-mib", "4", "--perf-details", "--expert-prefetch-depth", "1"]
-    for mode, window in (("sync", "1"), ("overlapped-2", "2"), ("overlapped-4", "2")):
-        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_PREFETCH_WINDOW": window}
-        prefix = root / f"fixed-{mode}"
+    for mode, window, early in (("sync", "1", "0"), ("overlapped-2", "2", "0"), ("overlapped-4", "2", "0"),
+                                ("overlapped-2", "2", "1"), ("overlapped-4", "2", "1")):
+        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_PREFETCH_WINDOW": window,
+                            "LLAMA_EXPERT_PREFETCH_EARLY": early}
+        name = mode + ("-early" if early == "1" else "")
+        prefix = root / f"fixed-{name}"
         run(command(exe, "baseline", model, 0, "mmap", prefix, label) + options,
             prefix.with_suffix(".log"), env=env)
         metrics = json.loads(prefix.with_suffix(".metrics.json").read_text())
         verify(metrics["prefetch"]["slots"] == int(window) and metrics["prefetch"]["in_use"] == 0,
                f"{mode}: staging configuration or drain differs")
+        verify(metrics["expert_prefetch_early"] == (early == "1"), "Early configuration not reported")
         for suffix in (".boundary", ".logits", ".ffn_moe_topk-0", ".ffn_moe_topk-1"):
             verify(prefix.with_suffix(suffix).read_bytes() == (root / ("fixed-sync" + suffix)).read_bytes(),
                    f"{mode} window {window} changed {suffix}")
-        prefix = root / f"greedy-{mode}"
+        prefix = root / f"greedy-{name}"
         run(command(exe, "baseline", model, 0, "mmap", prefix, label) + options +
             ["--generate", "--prompt-tokens", "1,19,7", "--max-new-tokens", "4"],
             prefix.with_suffix(".log"), env=env)

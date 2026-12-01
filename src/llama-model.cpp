@@ -1519,10 +1519,16 @@ struct llama_external_experts {
             [](void * context, const void * scope, uint64_t begin) { cache(context).compute_end(scope, begin); },
             [](void * context, const void * scope) { cache(context).finish_prefetch(scope); },
             1,
+            false,
         };
         inline static const auto multi_prefetch_ops = [] {
             auto ops = prefetch_ops;
             ops.window = 2;
+            return ops;
+        }();
+        inline static const auto early_prefetch_ops = [] {
+            auto ops = multi_prefetch_ops;
+            ops.early = true;
             return ops;
         }();
 
@@ -1616,6 +1622,13 @@ struct llama_external_experts {
                 throw std::invalid_argument("Expert prefetch window must be 1 or 2; window 2 requires OL2/OL4 and a Pager budget");
             }
             prefetch_window = 2;
+        }
+        const char * early = std::getenv("LLAMA_EXPERT_PREFETCH_EARLY");
+        if (prefetch && early && std::strcmp(early, "0") != 0) {
+            if (std::strcmp(early, "1") != 0 || prefetch_window != 2) {
+                throw std::invalid_argument("LLAMA_EXPERT_PREFETCH_EARLY=1 requires Expert prefetch window 2");
+            }
+            prefetch_early = true;
         }
         size_t overhead = sizeof(*this);
         account(overhead, 1, sizeof(ggml_backend_buffer));
@@ -1718,6 +1731,7 @@ struct llama_external_experts {
     size_t slots = 1;
     size_t max_expert_bytes = 0;
     size_t prefetch_window = 0;
+    bool prefetch_early = false;
     size_t lru_overhead = 0;
     llama_expert_cache::statistics legacy;
     std::vector<uint8_t> slot;
@@ -2466,7 +2480,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 source.count = t->ne[2];
                 source.type = t->type;
                 if (pager_prefetch) {
-                    source.provider.prefetch = external.prefetch_window == 2
+                    source.provider.prefetch = external.prefetch_early ? &llama_external_experts::tensor_source::early_prefetch_ops :
+                        external.prefetch_window == 2
                         ? &llama_external_experts::tensor_source::multi_prefetch_ops
                         : &llama_external_experts::tensor_source::prefetch_ops;
                 }

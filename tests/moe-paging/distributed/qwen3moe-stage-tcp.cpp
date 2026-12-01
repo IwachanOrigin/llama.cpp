@@ -688,6 +688,7 @@ struct stage {
                 {"enabled", prefetch.payload_bytes != 0}, {"slots", prefetch.staging_slots},
                 {"peak_queued", prefetch.peak_queued}, {"peak_reading", prefetch.peak_reading},
                 {"peak_ready", prefetch.peak_ready}, {"promotions", prefetch.promotions},
+                {"scope_finish_waits", prefetch.scope_finish_waits},
                 {"payload_bytes", prefetch.payload_bytes}, {"management_bytes", prefetch.management_bytes},
                 {"requests", prefetch.requests}, {"issued", prefetch.issued},
                 {"skipped_resident", prefetch.skipped_resident}, {"skipped_busy", prefetch.skipped_busy},
@@ -1413,6 +1414,8 @@ int main(int argc, char ** argv) {
                         stage_performance::json(cfg.max_new_tokens)}};
             const char * reader = std::getenv("LLAMA_EXPERT_READER");
             perf->summary["expert_reader"] = reader ? reader : "sync";
+            const char * early = std::getenv("LLAMA_EXPERT_PREFETCH_EARLY");
+            perf->summary["expert_prefetch_early"] = cfg.expert_prefetch_depth && early && std::strcmp(early, "1") == 0;
         }
         if (cfg.expert_io_trace_limit) {
             cfg.expert_trace_limit = std::max(cfg.expert_trace_limit, cfg.expert_io_trace_limit);

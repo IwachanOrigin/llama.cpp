@@ -19,6 +19,7 @@ struct ggml_cpu_external_expert_prefetch {
     void (*compute_end)(void *, const void *, uint64_t);
     void (*finish)(void *, const void *);
     unsigned window;
+    bool early;
 };
 
 // A null data pointer means failure. The provider rolls back any reservation before returning it.

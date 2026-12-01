@@ -131,6 +131,92 @@ def provider_concurrency(reads):
             "demand_provider_ns": demand_ns, "prefetch_provider_ns": prefetch_ns}
 
 
+def interval_breakdown(provider, compute, waits):
+    """Lengths on the trace clock, with half-open intervals and no double counting."""
+    edges = defaultdict(lambda: [0, 0, 0])
+    for kind, spans in enumerate((provider, compute, waits)):
+        for begin, end in spans:
+            if end < begin:
+                raise ValueError("reversed timeline interval")
+            edges[begin][kind] += 1
+            edges[end][kind] -= 1
+    totals = Counter()
+    active = [0, 0, 0]
+    previous = None
+    for now, delta in sorted(edges.items()):
+        if previous is not None:
+            elapsed = now - previous
+            totals["provider_union_ns"] += elapsed * bool(active[0])
+            totals["provider_concurrent_ns"] += elapsed * (active[0] >= 2)
+            totals["observed_compute_provider_overlap_ns"] += elapsed * bool(active[0] and active[1])
+            totals["prefetch_demand_wait_union_ns"] += elapsed * bool(active[2])
+            totals[f"provider_depth_{active[0]}_ns"] += elapsed
+        active = [x + y for x, y in zip(active, delta)]
+        previous = now
+    totals["provider_sum_ns"] = sum(end - begin for begin, end in provider)
+    return dict(totals)
+
+
+def multi_job_timeline(reads, links, timing_rows, phases):
+    by_job = {row[13]: row for row in reads if len(row) > 13 and row[13]}
+    consumption = {job: (idx, waited) for idx, (job, waited) in links.items()}
+    groups = defaultdict(lambda: {"provider": [], "compute": [], "waits": [], "delivered_lifetimes": [],
+                                  "samples": defaultdict(list)})
+    for row in reads:
+        job = row[13] if len(row) > 13 else 0
+        idx = consumption.get(job, (None, False))[0] if job else row[0]
+        phase = phases[idx][0] if idx is not None else "unattributed"
+        group = groups[phase]
+        group["provider"].append((row[6], row[8]))
+        group["samples"]["provider_ns"].append(row[8] - row[6])
+        group["samples"]["provider_queue_ns"].append(row[7])
+        if row[11] is not None:
+            group["samples"]["file_api_ns"].append(row[11])
+    seen = set()
+    for row in timing_rows:
+        idx, job, submit, start, end, ready, demand, wait_begin, wait_end, compute_begin, compute_end = row
+        if job in seen or job not in by_job or idx not in links or links[idx][0] != job:
+            raise ValueError("invalid multi-job delivery identity")
+        seen.add(job)
+        if not 0 < submit <= start <= end <= ready or not submit <= demand:
+            raise ValueError("invalid multi-job timestamps")
+        group = groups[phases[idx][0]]
+        group["samples"]["submit_to_demand_ns"].append(demand - submit)
+        group["samples"]["reader_start_to_demand_ns"].append(demand - start)
+        group["samples"]["ready_margin_ns"].append(demand - ready)
+        if compute_begin or compute_end:
+            if not 0 < compute_begin <= compute_end <= demand:
+                raise ValueError("invalid observed compute interval")
+            group["compute"].append((compute_begin, compute_end))
+        if links[idx][1]:
+            if not demand <= wait_begin <= ready <= wait_end:
+                raise ValueError("invalid multi-job wait")
+            group["waits"].append((wait_begin, wait_end))
+            group["samples"]["prefetch_demand_wait_ns"].append(wait_end - wait_begin)
+        elif wait_begin or wait_end:
+            raise ValueError("wait timestamps for ready hit")
+        # Demand arrival (or the end of its wait) precedes the untraced payload swap.
+        group["delivered_lifetimes"].append((submit, wait_end if links[idx][1] else demand))
+        group["samples"]["waited"].append(int(links[idx][1]))
+    if seen != set(consumption):
+        raise ValueError("missing delivery timestamp")
+    results = {}
+    for phase, group in groups.items():
+        occupancy = interval_breakdown(group["delivered_lifetimes"], [], [])
+        at_least_one = occupancy.get("provider_union_ns", 0)
+        at_least_two = occupancy.get("provider_concurrent_ns", 0)
+        results[phase] = interval_breakdown(group["provider"], group["compute"], group["waits"]) | {
+            "delivered_live_at_least_one_ns": at_least_one,
+            "delivered_live_at_least_two_ns": at_least_two,
+            "delivered_live_one_share_of_nonzero": (at_least_one - at_least_two) / at_least_one if at_least_one else None,
+            "distributions": {name: distribution(values) for name, values in group["samples"].items()
+                              if name != "waited"},
+            "consumed_waited": sum(group["samples"]["waited"]),
+            "consumed_ready": len(group["samples"]["waited"]) - sum(group["samples"]["waited"]),
+        }
+    return results
+
+
 def analyze(folder, role, gguf):
     def path(suffix):
         return folder / (role + suffix)
@@ -151,6 +237,8 @@ def analyze(folder, role, gguf):
         next(f)
         slots_by_index = [json.loads(line)[4] for line in f]
     phases, groups = {}, []
+    tensor_runs = defaultdict(list)
+    first_accesses = set()
     types = defaultdict(Counter)
     for span in header["requests"]:
         group, previous = [], None
@@ -167,11 +255,15 @@ def analyze(folder, role, gguf):
                 counts["bypassed" if slots_by_index[idx] >= header["resident_slots"] else "admitted"] += 1
             if group and previous != source:
                 groups.append(group)
+                tensor_runs[label].append(len(group))
                 group = []
+            if not group:
+                first_accesses.add(idx)
             group.append((key, size, int(layer)))
             previous = source
         if group:
             groups.append(group)
+            tensor_runs[label].append(len(group))
     subsets = defaultdict(lambda: defaultdict(list))
     service = defaultdict(list)
     reader_wait = "shard_mutex" if metrics.get("expert_reader", "sync") == "sync" else "reader_lane_queue"
@@ -185,6 +277,19 @@ def analyze(folder, role, gguf):
     timing = path(".prefetch-timing.jsonl")
     simulation = []
     single_job = metrics.get("prefetch", {}).get("slots", 0) <= 1
+    timeline = None
+    if timing.exists():
+        with path(".prefetch-delivery.jsonl").open(encoding="utf-8") as f:
+            links = {idx: (job, waited) for idx, job, waited in map(json.loads, f)}
+        with timing.open(encoding="utf-8") as f:
+            meta = json.loads(next(f))
+            if meta["version"] != 1 or not meta["complete"] or meta["dropped_accesses"]:
+                raise ValueError("incomplete prefetch timing trace")
+            timeline = multi_job_timeline(reads, links, map(json.loads, f), phases)
+        for label, result in timeline.items():
+            first_reads = [row[8] - row[6] for row in reads if row[0] in first_accesses and phases[row[0]][0] == label]
+            result["first_tensor_run_demand_provider_ns"] = distribution(first_reads)
+            result["experts_per_contiguous_tensor_run"] = distribution(tensor_runs[label], "experts")
     if timing.exists() and single_job:
         async_reads = {r[13]: r for r in reads if len(r) == 14 and r[13]}
         service_by_index = {row[0]: row[8] - row[6] for row in reads if row[0] is not None}
@@ -262,6 +367,7 @@ def analyze(folder, role, gguf):
             "reader_summary": {"calls": metrics["pager"]["disk_reads"], "bytes": metrics["pager"]["bytes_read"],
                                "adjacent_same_tensor_reads": reconciled["same_tensor_adjacent_forward_reads"]},
             "timing_available": timing.is_file(), "single_job_timing_analysis_supported": single_job,
+            "phase_timeline": timeline,
             "measured_prefetch": measured,
             "intervals": {group: {name: distribution(vals) for name, vals in data.items()}
                           for group, data in subsets.items()},

@@ -14,6 +14,7 @@ def load(path, role):
     data.setdefault("expert_prefetch_depth", 0)
     data.setdefault("pager_policy", "lru")  # Older Stage binaries use Global LRU.
     data.setdefault("expert_reader", "sync")
+    data.setdefault("expert_prefetch_early", False)
     data.setdefault("expert_prefetch_window", data.get("prefetch", {}).get("slots", data["expert_prefetch_depth"]))
     suffix = ".metrics.json"
     if not path.name.endswith(suffix):
@@ -45,7 +46,8 @@ def compare(paths):
     base, front, back = values
     shared = ("revision", "version", "model_identity", "identity_source", "context",
               "effective_context", "batch", "threads", "pager_budget_mib", "pager_policy", "expert_prefetch_depth", "io",
-              "hidden", "vocab", "split", "layers", "cache_state_label", "expert_reader", "expert_prefetch_window")
+              "hidden", "vocab", "split", "layers", "cache_state_label", "expert_reader", "expert_prefetch_window",
+              "expert_prefetch_early")
     for key in shared:
         if any(item[key] != base[key] for item in values):
             raise ValueError(f"run condition differs: {key}")
@@ -172,7 +174,7 @@ def main():
                 raise ValueError("repetition differs: per-role transport settings")
             for key in ("prompt_token_sha256", "model_identity", "revision", "context", "batch", "threads",
                         "pager_budget_mib", "pager_policy", "expert_prefetch_depth", "io", "max_new_tokens", "cache_state_label",
-                        "expert_reader", "expert_prefetch_window"):
+                        "expert_reader", "expert_prefetch_window", "expert_prefetch_early"):
                 if values[0][key] != reference[key]:
                     raise ValueError(f"repetition differs: {key}")
         if len(results) > 1:

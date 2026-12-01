@@ -17,6 +17,27 @@ def fixture(path, name=b"blk.0.ffn_gate_exps.weight"):
 
 
 class PrefetchTiming(unittest.TestCase):
+    def test_multi_job_intersections(self):
+        tool = runpy.run_path(str(Path(__file__).with_name("analyze-expert-prefetch-latency.py")))
+        result = tool["interval_breakdown"]([(10, 30), (20, 40)], [(15, 25), (22, 35)], [(28, 40), (32, 44)])
+        self.assertEqual(result["provider_sum_ns"], 40)
+        self.assertEqual(result["provider_union_ns"], 30)
+        self.assertEqual(result["provider_concurrent_ns"], 10)
+        self.assertEqual(result["observed_compute_provider_overlap_ns"], 20)
+        self.assertEqual(result["prefetch_demand_wait_union_ns"], 16)
+
+    def test_multi_job_delivery_out_of_completion_order(self):
+        tool = runpy.run_path(str(Path(__file__).with_name("analyze-expert-prefetch-latency.py")))
+        def read(job, start, end):
+            return [None] * 6 + [start, 1, end, 1, 8, end - start - 1, True, job]
+        timeline = tool["multi_job_timeline"](
+            [read(8, 4, 8), read(7, 3, 12)], {1: (7, True), 2: (8, False)},
+            [(1, 7, 1, 3, 12, 13, 10, 11, 14, 6, 10),
+             (2, 8, 2, 4, 8, 9, 18, 0, 0, 6, 10)],
+            {1: ("prefill",), 2: ("prefill",)})["prefill"]
+        self.assertEqual(timeline["provider_concurrent_ns"], 4)
+        self.assertEqual((timeline["consumed_waited"], timeline["consumed_ready"]), (1, 1))
+
     def test_provider_concurrency(self):
         concurrency = runpy.run_path(str(Path(__file__).with_name("analyze-expert-prefetch-latency.py")))["provider_concurrency"]
 

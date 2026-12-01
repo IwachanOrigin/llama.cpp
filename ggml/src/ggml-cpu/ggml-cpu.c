@@ -1696,6 +1696,7 @@ static void ggml_compute_forward_mul_mat_id(
     ggml_barrier(params->threadpool);
 
     const struct ggml_cpu_external_expert_prefetch * prefetch = external ? external->prefetch : NULL;
+    bool first_expert = true;
     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
         const int64_t cne1 = matrix_row_counts[cur_a];
 
@@ -1713,9 +1714,13 @@ static void ggml_compute_forward_mul_mat_id(
         uint64_t expert_compute_begin = 0;
         if (external) {
             if (ith == 0) {
-                lease = prefetch ? prefetch->acquire(external->context, cur_a, nb02, dst) :
-                    external->acquire(external->context, cur_a, nb02);
-                if (prefetch && lease.data) {
+                const bool early = prefetch && prefetch->early && first_expert;
+                first_expert = false;
+                if (!early) {
+                    lease = prefetch ? prefetch->acquire(external->context, cur_a, nb02, dst) :
+                        external->acquire(external->context, cur_a, nb02);
+                }
+                if (prefetch && (early || lease.data)) {
                     const unsigned window = prefetch->window == 2 ? 2 : 1;
                     unsigned issued = 0;
                     for (int next = cur_a + 1; next < n_as && issued < window; ++next) {
@@ -1724,6 +1729,9 @@ static void ggml_compute_forward_mul_mat_id(
                             ++issued;
                         }
                     }
+                }
+                if (early) {
+                    lease = prefetch->acquire(external->context, cur_a, nb02, dst);
                 }
                 params->threadpool->external_expert_data = lease.data;
             }
