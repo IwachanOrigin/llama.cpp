@@ -445,6 +445,79 @@ void test_prefetch(file_source & files, bool tinylfu) {
     GGML_ASSERT(c.prefetch_stats().in_use == 0 && !c.stats().pinned_slots);
 }
 
+void test_prefetch_window(file_source & files) {
+    const size_t budget = cache::required_bytes(expert_bytes, 4, true) + cache::prefetch_bytes(expert_bytes, 2);
+    cache c(budget, expert_bytes, file_source::read, &files, true, 2, 2);
+    const int scope_a = 0, scope_b = 0;
+    const cache::key first{0, 0}, second{1, 0}, other{2, 0};
+    files.pause(0, first);
+    files.pause(1, second);
+    c.try_prefetch(&scope_a, first, expert_bytes);
+    files.wait_for_read(0);
+    c.try_prefetch(&scope_b, second, expert_bytes);
+    files.wait_for_read(1);
+    c.try_prefetch(&scope_b, first, expert_bytes);
+    c.try_prefetch(&scope_b, other, expert_bytes);
+    GGML_ASSERT(c.prefetch_stats().peak_reading == 2 && c.prefetch_stats().peak_in_use == 2);
+    GGML_ASSERT(c.prefetch_stats().duplicates == 1 && c.prefetch_stats().skipped_busy == 1);
+    GGML_ASSERT(c.policy_stats().updates == 0);
+    verify(c.acquire(other, expert_bytes, &scope_a), other);
+    files.resume(1);
+    verify(c.acquire(second, expert_bytes, &scope_b), second);
+    const auto previous_waits = c.prefetch_stats().wait_count;
+    auto owner = std::async(std::launch::async, [&] { return c.acquire(first, expert_bytes, &scope_b); });
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (c.prefetch_stats().wait_count == previous_waits) {
+        GGML_ASSERT(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    auto follower = std::async(std::launch::async, [&] { return c.acquire(first, expert_bytes, &scope_a); });
+    wait_for_waiters(c, 1);
+    files.resume(0);
+    auto a = get(owner), b = get(follower);
+    verify(a, first);
+    verify(b, first);
+    GGML_ASSERT(a.data() == b.data());
+    a.reset();
+    b.reset();
+    c.finish_prefetch(&scope_b);
+    c.finish_prefetch(&scope_a);
+    GGML_ASSERT(c.stats().disk_reads == 3 && c.stats().peak_allocated_bytes == budget);
+    GGML_ASSERT(c.policy_stats().updates == 4 && c.prefetch_stats().in_use == 0);
+    const cache::key failing{1, 1};
+    files.pause(0, failing, file_source::outcome::short_read);
+    c.try_prefetch(&scope_a, failing, expert_bytes);
+    files.wait_for_read(0);
+    GGML_ASSERT(!c.acquire(failing, expert_bytes - 1, &scope_b));
+    files.resume(0);
+    verify(c.acquire(failing, expert_bytes, &scope_b), failing);
+    GGML_ASSERT(c.prefetch_stats().fallback_reads == 1 && c.prefetch_stats().in_use == 0);
+}
+
+void test_prefetch_promotion(file_source & files) {
+    const size_t budget = cache::required_bytes(expert_bytes, 3) + cache::prefetch_bytes(expert_bytes, 2);
+    cache c(budget, expert_bytes, file_source::read, &files, false, 2, 1);
+    const int scope_a = 0, scope_b = 0;
+    const cache::key first{0, 0}, second{1, 0};
+    files.pause(0, first);
+    c.try_prefetch(&scope_a, first, expert_bytes);
+    files.wait_for_read(0);
+    c.try_prefetch(&scope_b, second, expert_bytes);
+    auto demand = std::async(std::launch::async, [&] { return c.acquire(second, expert_bytes, &scope_a); });
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (c.prefetch_stats().promotions == 0) {
+        GGML_ASSERT(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    files.resume(0);
+    verify(get(demand), second);
+    c.finish_prefetch(&scope_b);
+    GGML_ASSERT(c.prefetch_stats().in_use == 1);
+    verify(c.acquire(first, expert_bytes, &scope_a), first);
+    c.finish_prefetch(&scope_a);
+    GGML_ASSERT(c.stats().disk_reads == 2 && c.prefetch_stats().peak_reading == 1);
+}
+
 void test_prefetch_failure(file_source & files) {
     const size_t budget = cache::required_bytes(expert_bytes, 1) + cache::prefetch_bytes(expert_bytes);
     try {
@@ -525,6 +598,8 @@ int main(int argc, char ** argv) {
     test_budget_and_lru(files);
     test_prefetch(files, false);
     test_prefetch(files, true);
+    test_prefetch_window(files);
+    test_prefetch_promotion(files);
     test_prefetch_failure(files);
     test_prefetch_shutdown(files);
     test_prefetch_and_fallback_fail(files);

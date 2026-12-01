@@ -1518,7 +1518,13 @@ struct llama_external_experts {
             [](void * context) { return cache(context).compute_begin(); },
             [](void * context, const void * scope, uint64_t begin) { cache(context).compute_end(scope, begin); },
             [](void * context, const void * scope) { cache(context).finish_prefetch(scope); },
+            1,
         };
+        inline static const auto multi_prefetch_ops = [] {
+            auto ops = prefetch_ops;
+            ops.window = 2;
+            return ops;
+        }();
 
         static void release(void * context, ggml_cpu_external_expert_lease lease) noexcept {
             auto & owner = *static_cast<tensor_source *>(context)->owner;
@@ -1603,6 +1609,14 @@ struct llama_external_experts {
         }
         const char * timing_option = std::getenv("LLAMA_EXPERT_READER_STATS");
         const bool timing = timing_option && std::strcmp(timing_option, "1") == 0;
+        const char * window = std::getenv("LLAMA_EXPERT_PREFETCH_WINDOW");
+        prefetch_window = prefetch ? 1 : 0;
+        if (prefetch && window && std::strcmp(window, "1") != 0) {
+            if (std::strcmp(window, "2") != 0 || (lanes != 2 && lanes != 4) || !budget) {
+                throw std::invalid_argument("Expert prefetch window must be 1 or 2; window 2 requires OL2/OL4 and a Pager budget");
+            }
+            prefetch_window = 2;
+        }
         size_t overhead = sizeof(*this);
         account(overhead, 1, sizeof(ggml_backend_buffer));
         account(overhead, count, sizeof(tensor_source));
@@ -1610,9 +1624,8 @@ struct llama_external_experts {
         for (const auto & file : shards) {
             account(overhead, 1, file->retained_bytes());
         }
-        if (lanes) {
-            account(overhead, 1, llama_overlapped_reader::retained_bytes(shards.size(), lanes));
-        }
+        const size_t reader_bytes = lanes ? llama_overlapped_reader::retained_bytes(shards.size(), lanes) : 0;
+        account(overhead, 1, reader_bytes);
         max_expert_bytes = max_slice;
         lru_overhead = overhead;
         account(lru_overhead, 1, sizeof(lru_state));
@@ -1626,7 +1639,7 @@ struct llama_external_experts {
                 throw std::runtime_error("external Expert cache budget does not fit one slot and provider metadata");
             }
             cache_budget = budget - overhead;
-            const size_t extra = prefetch ? llama_expert_cache::prefetch_bytes(max_slice) : 0;
+            const size_t extra = llama_expert_cache::prefetch_bytes(max_slice, prefetch_window);
             if (extra >= cache_budget) {
                 throw std::invalid_argument("Pager budget cannot fit Expert prefetch storage");
             }
@@ -1640,12 +1653,13 @@ struct llama_external_experts {
         sources = std::make_unique<tensor_source[]>(count);
         if (!no_alloc) {
             if (lanes) {
-                overlapped = std::make_unique<llama_overlapped_reader>(shards, lanes, timing);
+                overlapped = std::make_unique<llama_overlapped_reader>(shards, lanes, timing, prefetch_window == 2);
             }
             if (budget) {
                 lru = std::make_unique<lru_state>();
                 lru->shard_mutexes = std::make_unique<std::mutex[]>(shards.size());
-                lru->cache = std::make_unique<llama_expert_cache>(cache_budget, max_slice, read_expert, this, tinylfu, prefetch);
+                lru->cache = std::make_unique<llama_expert_cache>(cache_budget, max_slice, read_expert, this, tinylfu,
+                    prefetch_window, prefetch_window == 2 && lanes == 4 ? 2 : 0);
                 allocated_bytes = overhead + lru->cache->stats().peak_allocated_bytes;
             } else {
                 slot.resize(max_slice);
@@ -1654,7 +1668,8 @@ struct llama_external_experts {
         }
         LLAMA_LOG_INFO("external Expert pager: mode=%s slots=%zu budget_bytes=%zu peak_allocated_bytes=%zu\n",
             budget ? (tinylfu ? "tinylfu" : "lru") : "single", slots, budget, allocated_bytes);
-        LLAMA_LOG_INFO("external Expert Reader: mode=%s lanes=%u timing=%d\n", reader.c_str(), lanes, timing);
+        LLAMA_LOG_INFO("external Expert Reader: mode=%s lanes=%u timing=%d reader_management_bytes=%zu prefetch_window=%zu\n",
+            reader.c_str(), lanes, timing, reader_bytes, prefetch_window);
     }
 
     ~llama_external_experts() {
@@ -1683,9 +1698,12 @@ struct llama_external_experts {
                 " requested_bytes=%" PRIu64 " completed_bytes=%" PRIu64 " errors=%" PRIu64
                 " immediate=%" PRIu64 " pending=%" PRIu64 " cancellations=%" PRIu64
                 " queue_ns=%" PRIu64 " service_ns=%" PRIu64 " span_ns=%" PRIu64
-                " peak_observed_pending=%u buffer_bytes=0\n", s.demand, s.prefetch, s.requested_bytes,
+                " peak_observed_pending=%u buffer_bytes=0 peak_lanes=%u lane_waits=%" PRIu64
+                " lane_wait_ns=%" PRIu64 " demand_service_ns=%" PRIu64 " prefetch_service_ns=%" PRIu64 "\n",
+                s.demand, s.prefetch, s.requested_bytes,
                 s.completed_bytes, s.errors, s.immediate, s.pending, s.cancellations,
-                s.queue_ns, s.service_ns, s.wall_ns, s.peak_in_flight);
+                s.queue_ns, s.service_ns, s.wall_ns, s.peak_in_flight, s.peak_lanes, s.lane_waits,
+                s.lane_wait_ns, s.demand_service_ns, s.prefetch_service_ns);
         }
     }
 
@@ -1699,6 +1717,7 @@ struct llama_external_experts {
     size_t allocated_bytes = 0;
     size_t slots = 1;
     size_t max_expert_bytes = 0;
+    size_t prefetch_window = 0;
     size_t lru_overhead = 0;
     llama_expert_cache::statistics legacy;
     std::vector<uint8_t> slot;
@@ -2447,7 +2466,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 source.count = t->ne[2];
                 source.type = t->type;
                 if (pager_prefetch) {
-                    source.provider.prefetch = &llama_external_experts::tensor_source::prefetch_ops;
+                    source.provider.prefetch = external.prefetch_window == 2
+                        ? &llama_external_experts::tensor_source::multi_prefetch_ops
+                        : &llama_external_experts::tensor_source::prefetch_ops;
                 }
                 t->buffer = external_buffer.get();
                 t->extra = &source.provider;
@@ -3045,7 +3066,8 @@ size_t llama_model::pager_budget_for_slots(size_t slots) const {
     size_t total = pager.lru_overhead;
     llama_external_experts::account(total, 1, llama_expert_cache::required_bytes(pager.max_expert_bytes, slots, pager_tinylfu));
     if (pager_prefetch) {
-        llama_external_experts::account(total, 1, llama_expert_cache::prefetch_bytes(pager.max_expert_bytes));
+        llama_external_experts::account(total, 1, llama_expert_cache::prefetch_bytes(
+            pager.max_expert_bytes, std::max(size_t(1), pager.prefetch_window)));
     }
     return total;
 }

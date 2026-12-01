@@ -685,7 +685,9 @@ struct stage {
             const auto & policy = stats.policy;
             const auto prefetch = llama_get_expert_prefetch_metrics(model.get());
             perf->summary["prefetch"] = {
-                {"enabled", prefetch.payload_bytes != 0}, {"slots", prefetch.payload_bytes ? 1 : 0},
+                {"enabled", prefetch.payload_bytes != 0}, {"slots", prefetch.staging_slots},
+                {"peak_queued", prefetch.peak_queued}, {"peak_reading", prefetch.peak_reading},
+                {"peak_ready", prefetch.peak_ready}, {"promotions", prefetch.promotions},
                 {"payload_bytes", prefetch.payload_bytes}, {"management_bytes", prefetch.management_bytes},
                 {"requests", prefetch.requests}, {"issued", prefetch.issued},
                 {"skipped_resident", prefetch.skipped_resident}, {"skipped_busy", prefetch.skipped_busy},

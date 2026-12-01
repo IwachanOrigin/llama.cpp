@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 6 ]]; then
-    echo "Usage: bash distributed/run-stage-reader-validation.sh ROLE READER MODEL PROMPT OUT DETAIL" >&2
+if [[ $# != 6 && $# != 7 ]]; then
+    echo "Usage: bash distributed/run-stage-reader-validation.sh ROLE READER MODEL PROMPT OUT DETAIL [WINDOW]" >&2
     exit 2
 fi
 role=$1
@@ -11,15 +11,18 @@ model=$3
 prompt=$4
 out=$5
 detail=$6
+window=${7:-1}
 case "$role" in baseline|worker|coordinator) ;; *) exit 2 ;; esac
 case "$reader" in sync|overlapped-1|overlapped-2|overlapped-4) ;; *) exit 2 ;; esac
 case "$detail" in 0|1) ;; *) exit 2 ;; esac
+case "$reader:$window" in *:1|overlapped-2:2|overlapped-4:2) ;; *) exit 2 ;; esac
 
 exe=bin/qwen3moe-stage-tcp.exe
 port=50053
+accept_timeout_ms=300000
 flags=(--ctx 256 --batch 2 --threads 2 --pager-policy tinylfu --pager-budget-mib 512
        --expert-prefetch-depth 1 --perf-details --perf-cache-state uncontrolled
-       --accept-timeout-ms 90000 --response-timeout-ms 300000)
+       --accept-timeout-ms "$accept_timeout_ms" --response-timeout-ms 300000)
 if [[ $detail == 1 ]]; then
     flags+=(--expert-trace-limit 200000 --expert-io-trace-limit 200000)
 fi
@@ -29,6 +32,7 @@ mkdir -p "$out"
 set -o noclobber
 export LLAMA_EXPERT_READER="$reader"
 export LLAMA_EXPERT_READER_STATS="$detail"
+export LLAMA_EXPERT_PREFETCH_WINDOW="$window"
 case "$role" in
     baseline)
         "$exe" baseline "$model" 24 48 0 mmap "$out/baseline" auto "${flags[@]}" "${generate[@]}" >"$out/baseline.log" 2>&1 ;;

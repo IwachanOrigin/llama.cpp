@@ -64,9 +64,11 @@ public:
         uint64_t demand = 0, prefetch = 0, requested_bytes = 0, completed_bytes = 0;
         uint64_t immediate = 0, pending = 0, errors = 0, cancellations = 0;
         uint64_t queue_ns = 0, service_ns = 0, wall_ns = 0;
-        unsigned peak_in_flight = 0;
+        uint64_t lane_waits = 0, lane_wait_ns = 0;
+        uint64_t demand_service_ns = 0, prefetch_service_ns = 0;
+        unsigned peak_in_flight = 0, peak_lanes = 0;
     };
-    llama_overlapped_reader(const llama_files & files, unsigned lanes, bool timing);
+    llama_overlapped_reader(const llama_files & files, unsigned lanes, bool timing, bool reserve_demand = false);
     ~llama_overlapped_reader();
     static size_t retained_bytes(size_t shards, unsigned lanes);
     void read(size_t shard, uint64_t offset, void * dst, size_t bytes, bool prefetch, llama_file_read_sample * sample);

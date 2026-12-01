@@ -103,6 +103,34 @@ def replay(groups, depth, slots, readers, service, compute, layers, mode,
                            "ideal_compute_only_ns": compute_work}
 
 
+def provider_concurrency(reads):
+    if not reads:
+        return None
+    edges = Counter()
+    demand_ns = prefetch_ns = 0
+    demand = prefetch = 0
+    for row in reads:
+        begin, end = row[6], row[8]
+        if end < begin:
+            raise ValueError("provider interval ends before it begins")
+        edges[begin] += 1
+        edges[end] -= 1
+        if len(row) > 13 and row[13]:
+            prefetch += 1
+            prefetch_ns += end - begin
+        else:
+            demand += 1
+            demand_ns += end - begin
+    active = peak = 0
+    for timestamp in sorted(edges):
+        active += edges[timestamp]
+        peak = max(peak, active)
+    span = max(edges) - min(edges)
+    return {"peak_provider_calls": peak, "mean_provider_calls": (demand_ns + prefetch_ns) / span if span else None,
+            "span_ns": span, "demand_reads": demand, "prefetch_reads": prefetch,
+            "demand_provider_ns": demand_ns, "prefetch_provider_ns": prefetch_ns}
+
+
 def analyze(folder, role, gguf):
     def path(suffix):
         return folder / (role + suffix)
@@ -156,7 +184,8 @@ def analyze(folder, role, gguf):
             subsets["all_reader"]["file_api"].append(row[11])
     timing = path(".prefetch-timing.jsonl")
     simulation = []
-    if timing.exists():
+    single_job = metrics.get("prefetch", {}).get("slots", 0) <= 1
+    if timing.exists() and single_job:
         async_reads = {r[13]: r for r in reads if len(r) == 14 and r[13]}
         service_by_index = {row[0]: row[8] - row[6] for row in reads if row[0] is not None}
         compute_by_index = {}
@@ -223,12 +252,17 @@ def analyze(folder, role, gguf):
     stage_ns = metrics["stage"]["stage_execution_wall_ms"] * 1e6
     measured = metrics.get("prefetch", {})
     return {"role": role, "events": len(events), "resident_slots": header["resident_slots"],
-            "managed_bytes": header["managed_bytes"], "stage_ns": stage_ns,
-            "reader_busy_fraction_stage": measured["reader_ns"] / stage_ns if stage_ns and measured.get("enabled") else None,
+            "managed_bytes": header["managed_bytes"], "transient_slots": header["transient_slots"], "stage_ns": stage_ns,
+            "provider_concurrency": provider_concurrency(reads),
+            "reader_busy_fraction_stage": measured["reader_ns"] / stage_ns
+                if single_job and stage_ns and measured.get("enabled") else None,
+            "prefetch_provider_parallelism_stage": measured["reader_ns"] / stage_ns
+                if stage_ns and measured.get("enabled") else None,
             "miss_run_lengths": distribution(miss_runs, "accesses"),
             "reader_summary": {"calls": metrics["pager"]["disk_reads"], "bytes": metrics["pager"]["bytes_read"],
                                "adjacent_same_tensor_reads": reconciled["same_tensor_adjacent_forward_reads"]},
-            "timing_available": timing.is_file(), "measured_prefetch": measured,
+            "timing_available": timing.is_file(), "single_job_timing_analysis_supported": single_job,
+            "measured_prefetch": measured,
             "intervals": {group: {name: distribution(vals) for name, vals in data.items()}
                           for group, data in subsets.items()},
             "accesses": [{"phase": key[0], "source": key[1], "layer": key[2], "kind": key[3],

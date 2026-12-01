@@ -17,6 +17,21 @@ def fixture(path, name=b"blk.0.ffn_gate_exps.weight"):
 
 
 class PrefetchTiming(unittest.TestCase):
+    def test_provider_concurrency(self):
+        concurrency = runpy.run_path(str(Path(__file__).with_name("analyze-expert-prefetch-latency.py")))["provider_concurrency"]
+
+        def row(begin, end, job=0):
+            return [None] * 6 + [begin, 0, end] + [None] * 4 + [job]
+
+        self.assertIsNone(concurrency([]))
+        self.assertEqual(concurrency([row(0, 10), row(10, 20)])["peak_provider_calls"], 1)
+        stats = concurrency([row(0, 10), row(2, 8, 1), row(3, 3)])
+        self.assertEqual(stats["peak_provider_calls"], 2)
+        self.assertAlmostEqual(stats["mean_provider_calls"], 1.6)
+        self.assertEqual((stats["demand_reads"], stats["prefetch_reads"]), (2, 1))
+        with self.assertRaises(ValueError):
+            concurrency([row(2, 1)])
+
     def test_decomposition(self):
         tools = runpy.run_path(str(Path(__file__).with_name("analyze-expert-prefetch-latency.py")))
         row = (1, 3, 10, 12, 40, 42, 25, 27, 45, 14, 24)

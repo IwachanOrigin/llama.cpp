@@ -446,11 +446,15 @@ endif()
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 
-if (BUILD_SHARED_LIBS)
+if (BUILD_SHARED_LIBS OR WIN32)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)
 else()
     llama_build_and_test(test-llama-mmap.cpp LABEL behavior)
+endif()
+if (WIN32)
+    target_compile_definitions(test-llama-mmap PRIVATE LLAMA_TEST_OVERLAPPED_IO)
+    set_tests_properties(test-llama-mmap PROPERTIES TIMEOUT 60)
 endif()
 
 llama_build_and_test(test-tiled-mulmat.cpp  LABEL "main behavior backend"  LINK ggml)

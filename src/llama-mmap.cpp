@@ -724,8 +724,8 @@ struct llama_overlapped_reader::impl {
     std::unique_ptr<shard[]> files;
     std::unique_ptr<lane[]> lanes;
     size_t shard_count = 0;
-    unsigned lane_count = 0, in_flight = 0;
-    bool stopping = false, timing = false;
+    unsigned lane_count = 0, in_flight = 0, used_lanes = 0;
+    bool stopping = false, timing = false, reserve_demand = false;
     std::mutex mutex;
     std::condition_variable available;
     statistics counters;
@@ -736,6 +736,28 @@ struct llama_overlapped_reader::impl {
     }
 #endif
 };
+
+#ifdef _WIN32
+// Only the dedicated test build substitutes these three kernel calls.
+#ifdef LLAMA_TEST_OVERLAPPED_IO
+namespace llama_test_overlapped_io {
+    BOOL read(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+    BOOL result(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+    BOOL cancel(HANDLE, LPOVERLAPPED);
+    DWORD wait_event(HANDLE, DWORD);
+    void waiting_for_lane();
+}
+static constexpr auto expert_read_file = llama_test_overlapped_io::read;
+static constexpr auto expert_read_result = llama_test_overlapped_io::result;
+static constexpr auto expert_cancel_io = llama_test_overlapped_io::cancel;
+static constexpr auto expert_wait_event = llama_test_overlapped_io::wait_event;
+#else
+static constexpr auto expert_read_file = ReadFile;
+static constexpr auto expert_read_result = GetOverlappedResult;
+static constexpr auto expert_cancel_io = CancelIoEx;
+static constexpr auto expert_wait_event = WaitForSingleObject;
+#endif
+#endif
 
 size_t llama_overlapped_reader::retained_bytes(size_t shards, unsigned lanes) {
 #ifdef _WIN32
@@ -753,13 +775,17 @@ size_t llama_overlapped_reader::retained_bytes(size_t shards, unsigned lanes) {
 #endif
 }
 
-llama_overlapped_reader::llama_overlapped_reader(const llama_files & files, unsigned lanes, bool timing) {
+llama_overlapped_reader::llama_overlapped_reader(const llama_files & files, unsigned lanes, bool timing, bool reserve_demand) {
     retained_bytes(files.size(), lanes);
+    if (reserve_demand && lanes < 2) {
+        throw std::invalid_argument("Demand reservation needs at least two Reader lanes");
+    }
 #ifdef _WIN32
     state = std::make_unique<impl>();
     state->shard_count = files.size();
     state->lane_count = lanes;
     state->timing = timing;
+    state->reserve_demand = reserve_demand;
     state->files = std::make_unique<impl::shard[]>(files.size());
     state->lanes = std::make_unique<impl::lane[]>(lanes);
     for (size_t i = 0; i < files.size(); ++i) {
@@ -790,7 +816,7 @@ void llama_overlapped_reader::stop() noexcept {
         std::lock_guard<std::mutex> lock(state->mutex);
         state->stopping = true;
         for (size_t i = 0; i < state->shard_count; ++i) {
-            CancelIoEx(state->files[i].file.value, nullptr);
+            expert_cancel_io(state->files[i].file.value, nullptr);
         }
     }
     state->available.notify_all();
@@ -824,12 +850,22 @@ void llama_overlapped_reader::read(size_t shard, uint64_t offset, void * dst, si
         ++s.counters.errors;
         throw std::runtime_error("Overlapped Expert read range is outside the shard");
     }
+    auto * const first = s.lanes.get() + (prefetch && s.reserve_demand);
     auto * const end = s.lanes.get() + s.lane_count;
     auto * lane = end;
-    s.available.wait(lock, [&] {
-        lane = std::find_if(s.lanes.get(), end, [](const impl::lane & item) { return !item.busy; });
+    const auto lane_available = [&] {
+        lane = std::find_if(first, end, [](const impl::lane & item) { return !item.busy; });
         return s.stopping || lane != end;
-    });
+    };
+    if (!lane_available()) {
+        ++s.counters.lane_waits;
+        const auto lane_wait_start = timing ? impl::clock::now() : impl::clock::time_point{};
+#ifdef LLAMA_TEST_OVERLAPPED_IO
+        llama_test_overlapped_io::waiting_for_lane();
+#endif
+        s.available.wait(lock, lane_available);
+        if (timing) s.counters.lane_wait_ns += impl::ns(lane_wait_start);
+    }
     if (s.stopping) {
         ++s.counters.errors;
         throw std::runtime_error("Overlapped Expert Reader stopped");
@@ -843,13 +879,14 @@ void llama_overlapped_reader::read(size_t shard, uint64_t offset, void * dst, si
         throw std::runtime_error("cannot reset Overlapped Expert Reader event");
     }
     lane->busy = true;
+    s.counters.peak_lanes = std::max(s.counters.peak_lanes, ++s.used_lanes);
     const HANDLE file = s.files[shard].file.value;
     const auto started = timing ? impl::clock::now() : impl::clock::time_point{};
     const auto queue_ns = timing ? impl::ns(queued, started) : 0;
     if (s.timing && s.first_submission == impl::clock::time_point{}) s.first_submission = started;
     DWORD completed = 0;
     // Serialize submission with stop(), but wait outside the pool lock.
-    DWORD error = ReadFile(file, dst, DWORD(bytes), nullptr, &op) ? ERROR_SUCCESS : GetLastError();
+    DWORD error = expert_read_file(file, dst, DWORD(bytes), nullptr, &op) ? ERROR_SUCCESS : GetLastError();
     const bool pending = error == ERROR_IO_PENDING;
     if (pending) {
         ++s.in_flight;
@@ -857,31 +894,37 @@ void llama_overlapped_reader::read(size_t shard, uint64_t offset, void * dst, si
     }
     lock.unlock();
     bool cancel_requested = false;
-    const DWORD wait_result = pending ? WaitForSingleObject(op.hEvent, 30000) : WAIT_OBJECT_0;
+    const DWORD wait_result = pending ? expert_wait_event(op.hEvent, 30000) : WAIT_OBJECT_0;
     if (wait_result != WAIT_OBJECT_0) {
         error = wait_result == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
         cancel_requested = true;
-        CancelIoEx(file, &op);
+        expert_cancel_io(file, &op);
         // The request can complete concurrently with cancellation. Always drain.
-        GetOverlappedResult(file, &op, &completed, TRUE);
+        expert_read_result(file, &op, &completed, TRUE);
     } else if (pending || error == ERROR_SUCCESS) {
-        error = GetOverlappedResult(file, &op, &completed, TRUE) ? ERROR_SUCCESS : GetLastError();
+        error = expert_read_result(file, &op, &completed, TRUE) ? ERROR_SUCCESS : GetLastError();
     }
     const auto finished = timing ? impl::clock::now() : impl::clock::time_point{};
     const auto service_ns = timing ? impl::ns(started, finished) : 0;
     const bool success = error == ERROR_SUCCESS && completed == bytes;
     lock.lock();
     if (pending) --s.in_flight;
+    --s.used_lanes;
     lane->busy = false;
     s.counters.queue_ns += queue_ns;
     s.counters.service_ns += service_ns;
+    (prefetch ? s.counters.prefetch_service_ns : s.counters.demand_service_ns) += service_ns;
     s.last_completion = std::max(s.last_completion, finished);
     s.counters.completed_bytes += completed;
     if (!success) ++s.counters.errors;
     if (cancel_requested || error == ERROR_OPERATION_ABORTED) ++s.counters.cancellations;
     if (success) ++(pending ? s.counters.pending : s.counters.immediate);
     lock.unlock();
-    s.available.notify_one();
+    if (s.reserve_demand) {
+        s.available.notify_all(); // A released Demand lane cannot serve Prefetch waiters.
+    } else {
+        s.available.notify_one();
+    }
     if (sample) {
         sample->read_api_ns = service_ns;
         sample->read_api_calls = 1;

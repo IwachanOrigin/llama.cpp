@@ -42,6 +42,8 @@ public:
         uint64_t cancelled = 0, discarded = 0, discarded_bytes = 0, fallback_reads = 0;
         uint64_t overlap_ns = 0;
         size_t payload_bytes = 0, management_bytes = 0, in_use = 0, peak_in_use = 0;
+        size_t staging_slots = 0, peak_queued = 0, peak_reading = 0, peak_ready = 0;
+        uint64_t promotions = 0;
     };
 
     struct statistics {
@@ -88,7 +90,8 @@ public:
     };
 
     // The cache and reader context must outlive all acquires and leases.
-    llama_expert_cache(size_t budget, size_t max_expert_bytes, read_fn reader, void * reader_context, bool tinylfu = false, bool prefetch_enabled = false);
+    llama_expert_cache(size_t budget, size_t max_expert_bytes, read_fn reader, void * reader_context,
+                       bool tinylfu = false, size_t prefetch_slots = 0, size_t prefetch_workers = 0);
     ~llama_expert_cache();
     llama_expert_cache(const llama_expert_cache &) = delete;
     llama_expert_cache & operator=(const llama_expert_cache &) = delete;
@@ -102,7 +105,7 @@ public:
     void compute_end(const void * scope, uint64_t begin);
     void finish_prefetch(const void * scope);
     prefetch_statistics prefetch_stats() const;
-    static size_t prefetch_bytes(size_t max_expert_bytes);
+    static size_t prefetch_bytes(size_t max_expert_bytes, size_t count = 1);
     static uint64_t prefetch_reader_id() noexcept;
     struct delivery_sample {
         uint64_t submit, reader_start, reader_end, ready, demand_begin, wait_begin, wait_end,
@@ -120,7 +123,8 @@ public:
     }
 
 private:
-    void discard_prefetch(); // mutex held
+    void discard_prefetch(prefetch_state & job); // mutex held
+    void measure_prefetch(); // mutex held
     void prefetch_loop();
     void unlink(slot & storage);
     void touch(slot & storage);
@@ -137,6 +141,7 @@ private:
     slot * slots = nullptr;
     admission * frequency = nullptr;
     prefetch_state * pending = nullptr;
+    size_t prefetch_slots = 0;
     slot * newest = nullptr;
     slot * oldest = nullptr;
     trace_fn trace = nullptr;

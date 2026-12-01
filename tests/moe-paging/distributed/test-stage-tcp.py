@@ -338,10 +338,11 @@ def generation(exe, model, root, label):
                "Expert I/O trace cap was not enforced")
     verify(limited.with_suffix(".generated_tokens").read_bytes() == a, "truncation changed generation")
     tinylfu = root / "trace-tinylfu"
+    single_window = os.environ | {"LLAMA_EXPERT_PREFETCH_WINDOW": "1"}
     run(command(exe, "baseline", model, 0, "mmap", tinylfu, label) + options +
         ["--pager-policy", "tinylfu", "--pager-budget-mib", "2", "--expert-io-trace-limit", "10000",
          "--expert-prefetch-depth", "1", "--perf-details"],
-        root / "trace-tinylfu.log")
+        root / "trace-tinylfu.log", env=single_window)
     for suffix in (".generated_tokens", ".generated.txt"):
         verify(tinylfu.with_suffix(suffix).read_bytes() == baseline.with_suffix(suffix).read_bytes(),
                "TinyLFU changed generation")
@@ -376,7 +377,7 @@ def generation(exe, model, root, label):
         sample = root / ("one-thread-depth-" + depth)
         run(command(exe, "baseline", model, 0, "mmap", sample, label) + options +
             ["--threads", "1", "--pager-policy", "tinylfu", "--pager-budget-mib", "2",
-             "--expert-prefetch-depth", depth], root / (sample.name + ".log"))
+             "--expert-prefetch-depth", depth], root / (sample.name + ".log"), env=single_window)
         one_thread.append(tuple(sample.with_suffix(suffix).read_bytes()
                                 for suffix in (".generated_tokens", ".generated.txt")))
     verify(one_thread[0] == one_thread[1], "prefetch changed one-thread generation")
@@ -628,7 +629,7 @@ def reader_equivalence(exe, model, root, label):
     flags = ["--pager-policy", "tinylfu", "--pager-budget-mib", "2", "--perf-details"]
     for mode in modes:
         prefix = root / mode
-        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_READER_STATS": "1"}
+        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_READER_STATS": "1", "LLAMA_EXPERT_PREFETCH_WINDOW": "1"}
         log = run(command(exe, "baseline", model, 0, "mmap", prefix, label) + flags, prefix.with_suffix(".log"), env=env)
         if mode != "sync":
             for suffix in (".boundary", ".logits", ".ffn_moe_topk-0", ".ffn_moe_topk-1"):
@@ -646,6 +647,27 @@ def reader_equivalence(exe, model, root, label):
     log = run(command(exe, "baseline", model, 0, "mmap", bad, label), bad.with_suffix(".log"), expected=1,
               env=os.environ | {"LLAMA_EXPERT_READER": rejected})
     verify(("must be sync" if sys.platform == "win32" else "requires Windows") in log, "invalid Reader config accepted")
+    if sys.platform != "win32":
+        return
+    options = ["--pager-policy", "tinylfu", "--pager-budget-mib", "4", "--perf-details", "--expert-prefetch-depth", "1"]
+    for mode, window in (("sync", "1"), ("overlapped-2", "2"), ("overlapped-4", "2")):
+        env = os.environ | {"LLAMA_EXPERT_READER": mode, "LLAMA_EXPERT_PREFETCH_WINDOW": window}
+        prefix = root / f"fixed-{mode}"
+        run(command(exe, "baseline", model, 0, "mmap", prefix, label) + options,
+            prefix.with_suffix(".log"), env=env)
+        metrics = json.loads(prefix.with_suffix(".metrics.json").read_text())
+        verify(metrics["prefetch"]["slots"] == int(window) and metrics["prefetch"]["in_use"] == 0,
+               f"{mode}: staging configuration or drain differs")
+        for suffix in (".boundary", ".logits", ".ffn_moe_topk-0", ".ffn_moe_topk-1"):
+            verify(prefix.with_suffix(suffix).read_bytes() == (root / ("fixed-sync" + suffix)).read_bytes(),
+                   f"{mode} window {window} changed {suffix}")
+        prefix = root / f"greedy-{mode}"
+        run(command(exe, "baseline", model, 0, "mmap", prefix, label) + options +
+            ["--generate", "--prompt-tokens", "1,19,7", "--max-new-tokens", "4"],
+            prefix.with_suffix(".log"), env=env)
+        for suffix in (".generated_tokens", ".generated.txt"):
+            verify(prefix.with_suffix(suffix).read_bytes() == (root / ("greedy-sync" + suffix)).read_bytes(),
+                   f"{mode} window {window} changed {suffix}")
 
 
 def main(exe, single, split, logs=None):
@@ -661,7 +683,8 @@ def main(exe, single, split, logs=None):
                 if io == "mmap":
                     tiny = path / "tinylfu"
                     tiny.mkdir()
-                    distributed(exe, model, io, tiny, label, ["--pager-policy", "tinylfu", "--pager-budget-mib", "2",
+                    budget = "4" if os.getenv("LLAMA_EXPERT_PREFETCH_WINDOW") == "2" else "2"
+                    distributed(exe, model, io, tiny, label, ["--pager-policy", "tinylfu", "--pager-budget-mib", budget,
                                                               "--expert-io-trace-limit", "10000", "--expert-prefetch-depth", "1", "--tcp-perf-details"])
                     names = (".boundary", ".logits", ".ffn_moe_topk-0", ".ffn_moe_topk-1")
                     for suffix in names:

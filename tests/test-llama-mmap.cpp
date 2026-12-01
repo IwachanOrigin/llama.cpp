@@ -24,6 +24,10 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <future>
+#include <array>
+#include <mutex>
+#include <condition_variable>
+#include <thread>
 #endif
 
 static constexpr size_t test_file_size = LLAMA_DIRECT_IO_BUFFER_SIZE + 3*1024*1024 + 1;
@@ -226,6 +230,264 @@ static void check_mmap(testing & t, const std::filesystem::path & path) {
 }
 
 #if defined(_WIN32)
+#ifdef LLAMA_TEST_OVERLAPPED_IO
+namespace llama_test_overlapped_io {
+BOOL read(HANDLE, LPVOID, DWORD, LPDWORD, LPOVERLAPPED);
+BOOL result(HANDLE, LPOVERLAPPED, LPDWORD, BOOL);
+BOOL cancel(HANDLE, LPOVERLAPPED);
+DWORD wait_event(HANDLE, DWORD);
+void waiting_for_lane();
+
+struct fixture {
+    struct operation {
+        OVERLAPPED * op = nullptr;
+        HANDLE file = nullptr;
+        uint8_t * destination = nullptr;
+        DWORD size = 0, error = ERROR_SUCCESS;
+    };
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<operation, 4> operations{};
+    size_t submitted = 0, reaped = 0, drain_calls = 0, lane_waiters = 0;
+    bool cancel_requested = false, immediate = false, release = false, force_timeout = false;
+    bool cancellation_target_valid = false;
+};
+static fixture * active = nullptr;
+
+BOOL read(HANDLE file, LPVOID data, DWORD bytes, LPDWORD transferred, LPOVERLAPPED op) {
+    if (!active) return ReadFile(file, data, bytes, transferred, op);
+    auto & test = *active;
+    std::lock_guard<std::mutex> lock(test.mutex);
+    auto & item = test.operations.at(test.submitted++);
+    item = {op, file, static_cast<uint8_t *>(data), bytes, ERROR_SUCCESS};
+    test.changed.notify_all();
+    if (test.immediate || test.release) {
+        std::fill_n(item.destination, bytes, uint8_t(0x5a));
+        SetEvent(op->hEvent);
+        return TRUE;
+    }
+    SetLastError(ERROR_IO_PENDING);
+    return FALSE;
+}
+
+BOOL result(HANDLE file, LPOVERLAPPED op, LPDWORD bytes, BOOL wait) {
+    if (!active) return GetOverlappedResult(file, op, bytes, wait);
+    auto & test = *active;
+    {
+        std::lock_guard<std::mutex> lock(test.mutex);
+        ++test.drain_calls;
+        test.changed.notify_all();
+    }
+    if (WaitForSingleObject(op->hEvent, wait ? 10000 : 0) != WAIT_OBJECT_0) {
+        SetLastError(ERROR_IO_INCOMPLETE);
+        return FALSE;
+    }
+    std::lock_guard<std::mutex> lock(test.mutex);
+    auto item = std::find_if(test.operations.begin(), test.operations.end(), [=](const fixture::operation & request) {
+        return request.op == op && request.file == file;
+    });
+    if (item == test.operations.end()) std::abort();
+    ++test.reaped;
+    item->op = nullptr;
+    *bytes = item->error == ERROR_SUCCESS ? item->size : 0;
+    SetLastError(item->error);
+    return item->error == ERROR_SUCCESS;
+}
+
+BOOL cancel(HANDLE file, LPOVERLAPPED op) {
+    if (!active) return CancelIoEx(file, op);
+    auto & test = *active;
+    std::lock_guard<std::mutex> lock(test.mutex);
+    test.cancel_requested = true;
+    test.cancellation_target_valid = std::any_of(test.operations.begin(), test.operations.end(),
+        [=](const fixture::operation & item) { return item.op && item.file == file && (!op || item.op == op); });
+    return TRUE; // The test chooses the terminal outcome and when to signal it.
+}
+
+DWORD wait_event(HANDLE event, DWORD timeout) {
+    return active && active->force_timeout ? WAIT_TIMEOUT : WaitForSingleObject(event, timeout);
+}
+
+void waiting_for_lane() {
+    if (!active) return;
+    std::lock_guard<std::mutex> lock(active->mutex);
+    ++active->lane_waiters;
+    active->changed.notify_all();
+}
+} // namespace llama_test_overlapped_io
+
+static void check_overlapped_stop(testing & t, const std::filesystem::path & path) {
+    using namespace llama_test_overlapped_io;
+    using namespace std::chrono_literals;
+    llama_files files;
+    files.push_back(std::make_unique<llama_file>(path.string().c_str(), "rb"));
+    fixture test;
+    struct active_fixture {
+        explicit active_fixture(fixture & test) { active = &test; }
+        ~active_fixture() { active = nullptr; }
+    } activation(test);
+    {
+        llama_overlapped_reader reader(files, 2, false);
+        const auto submit = [&](size_t offset) {
+            return std::async(std::launch::async, [&, offset] {
+                std::array<uint8_t, 8> data{};
+                try {
+                    reader.read(0, offset, data.data(), data.size(), false, nullptr);
+                    return std::all_of(data.begin(), data.end(), [](uint8_t byte) { return byte == 0x5a; }) ? 1 : -1;
+                } catch (const std::runtime_error &) {
+                    return 0;
+                }
+            });
+        };
+        auto first = submit(0);
+        auto second = submit(8);
+        bool both_pending;
+        {
+            std::unique_lock<std::mutex> lock(test.mutex);
+            both_pending = test.changed.wait_for(lock, 5s, [&] { return test.submitted == 2; });
+        }
+        auto queued = submit(16);
+        bool queued_before_stop;
+        {
+            std::unique_lock<std::mutex> lock(test.mutex);
+            queued_before_stop = test.changed.wait_for(lock, 5s, [&] { return test.lane_waiters == 1; });
+        }
+        reader.stop();
+        const bool queue_woke = queued.wait_for(5s) == std::future_status::ready;
+        const bool buffers_retained = first.wait_for(0s) != std::future_status::ready &&
+                                      second.wait_for(0s) != std::future_status::ready;
+        {
+            std::lock_guard<std::mutex> lock(test.mutex);
+            test.release = true;
+            for (size_t i = 0; i < test.submitted; ++i) {
+                auto & item = test.operations[i];
+                item.error = i == 0 ? ERROR_OPERATION_ABORTED : ERROR_SUCCESS;
+                if (i == 1) std::fill_n(item.destination, item.size, uint8_t(0x5a));
+                SetEvent(item.op->hEvent);
+            }
+        }
+        const auto a = first.get(), b = second.get();
+        const auto blocked = queued.get();
+        const auto stats = reader.stats();
+        t.assert_true("two operations pending before stop", both_pending);
+        t.assert_true("lane waiter entered before stop and woke", queued_before_stop && queue_woke && blocked == 0);
+        t.assert_true("both destinations live until terminal completion", buffers_retained);
+        t.assert_true("cancel races with normal completion", a + b == 1 && a >= 0 && b >= 0);
+        t.assert_true("each pending operation drained exactly once",
+            test.cancel_requested && test.cancellation_target_valid && test.reaped == 2);
+        t.assert_equal(2u, stats.peak_in_flight);
+        t.assert_equal(uint64_t(1), stats.cancellations);
+        t.assert_equal(uint64_t(1), stats.pending);
+    }
+    test.submitted = test.reaped = 0;
+    test.immediate = true;
+    llama_overlapped_reader fresh(files, 1, false);
+    std::array<uint8_t, 8> data{};
+    fresh.read(0, 0, data.data(), data.size(), false, nullptr);
+    t.assert_true("reinitialized Reader returns immediate data",
+        std::all_of(data.begin(), data.end(), [](uint8_t byte) { return byte == 0x5a; }));
+    t.assert_equal(uint64_t(1), fresh.stats().immediate);
+    t.assert_equal(0u, fresh.stats().peak_in_flight);
+
+    test.submitted = test.reaped = 0;
+    test.immediate = test.release = false;
+    auto reuse = std::async(std::launch::async, [&] {
+        fresh.read(0, 0, data.data(), data.size(), false, nullptr);
+        fresh.read(0, 8, data.data(), data.size(), false, nullptr);
+    });
+    {
+        std::unique_lock<std::mutex> lock(test.mutex);
+        if (!test.changed.wait_for(lock, 5s, [&] { return test.submitted >= 1; })) std::abort();
+        const HANDLE previous_event = test.operations[0].op->hEvent;
+        SetEvent(previous_event);
+        if (!test.changed.wait_for(lock, 5s, [&] { return test.submitted == 2; })) std::abort();
+        const HANDLE new_event = test.operations[1].op ? test.operations[1].op->hEvent : nullptr;
+        if (!new_event) {
+            t.assert_true("new operation retained until its own signal", false);
+        } else {
+            const auto new_state = WaitForSingleObject(new_event, 0);
+            SetEvent(new_event);
+            t.assert_true("reused lane cleared the earlier completion signal",
+                previous_event == new_event && new_state == WAIT_TIMEOUT);
+        }
+    }
+    reuse.get();
+    t.assert_equal(uint64_t(2), fresh.stats().pending);
+
+    test.submitted = test.reaped = test.drain_calls = 0;
+    test.cancel_requested = test.cancellation_target_valid = false;
+    test.force_timeout = true;
+    auto timed = std::async(std::launch::async, [&] {
+        try {
+            fresh.read(0, 0, data.data(), data.size(), false, nullptr);
+            return false;
+        } catch (const std::runtime_error &) {
+            return true;
+        }
+    });
+    {
+        std::unique_lock<std::mutex> lock(test.mutex);
+        if (!test.changed.wait_for(lock, 5s, [&] { return test.drain_calls == 1; })) std::abort();
+        t.assert_true("timeout cancels its exact pending request",
+            test.cancel_requested && test.cancellation_target_valid && test.reaped == 0);
+        t.assert_true("timeout cannot return before delayed completion", timed.wait_for(0s) != std::future_status::ready);
+        test.operations[0].error = ERROR_OPERATION_ABORTED;
+        SetEvent(test.operations[0].op->hEvent);
+    }
+    t.assert_true("timed-out read reports failure after draining", timed.get() && test.reaped == 1);
+    test.force_timeout = false;
+
+    for (const unsigned lanes : {2u, 4u}) {
+        test.submitted = test.reaped = test.lane_waiters = 0;
+        llama_overlapped_reader reserved(files, lanes, false, true);
+        const auto launch = [&](bool prefetch) {
+            return std::async(std::launch::async, [&, prefetch] {
+                std::array<uint8_t, 8> buffer{};
+                reserved.read(0, 0, buffer.data(), buffer.size(), prefetch, nullptr);
+            });
+        };
+        const size_t prefetch_count = lanes == 2 ? 1 : 2;
+        std::vector<std::future<void>> prefetched;
+        for (size_t i = 0; i < prefetch_count; ++i) prefetched.push_back(launch(true));
+        {
+            std::unique_lock<std::mutex> lock(test.mutex);
+            if (!test.changed.wait_for(lock, 5s, [&] { return test.submitted == prefetch_count; })) std::abort();
+        }
+        std::future<void> extra_prefetch;
+        if (lanes == 2) {
+            extra_prefetch = launch(true);
+            std::unique_lock<std::mutex> lock(test.mutex);
+            if (!test.changed.wait_for(lock, 5s, [&] { return test.lane_waiters == 1; })) std::abort();
+            t.assert_equal(prefetch_count, test.submitted);
+        }
+        auto demand = launch(false);
+        {
+            std::unique_lock<std::mutex> lock(test.mutex);
+            if (!test.changed.wait_for(lock, 5s, [&] { return test.submitted == prefetch_count + 1; })) std::abort();
+            SetEvent(test.operations[prefetch_count].op->hEvent);
+        }
+        const bool demand_completed = demand.wait_for(5s) == std::future_status::ready;
+        {
+            std::lock_guard<std::mutex> lock(test.mutex);
+            for (size_t i = 0; i < prefetch_count; ++i) SetEvent(test.operations[i].op->hEvent);
+        }
+        demand.get();
+        for (auto & request : prefetched) request.get();
+        if (extra_prefetch.valid()) {
+            {
+                std::unique_lock<std::mutex> lock(test.mutex);
+                if (!test.changed.wait_for(lock, 5s, [&] { return test.submitted == prefetch_count + 2; })) std::abort();
+                SetEvent(test.operations[prefetch_count + 1].op->hEvent);
+            }
+            extra_prefetch.get();
+            t.assert_equal(uint64_t(1), reserved.stats().lane_waits);
+        }
+        t.assert_true("Demand completes while Prefetch reads still pending", demand_completed);
+        t.assert_equal(unsigned(prefetch_count + 1), reserved.stats().peak_in_flight);
+    }
+}
+#endif
+
 static void check_overlapped(testing & t, const std::filesystem::path & path) {
     temporary_file sparse;
     constexpr uint64_t high_offset = (uint64_t(1) << 32) + 123;
@@ -321,6 +583,9 @@ int main() {
     t.test("llama_mmap", [&] (testing & t) { check_mmap(t, test_file.path); });
 #ifdef _WIN32
     t.test("llama_file.overlapped", [&] (testing & t) { check_overlapped(t, test_file.path); });
+#ifdef LLAMA_TEST_OVERLAPPED_IO
+    t.test("llama_file.overlapped_stop", [&] (testing & t) { check_overlapped_stop(t, test_file.path); });
+#endif
 #endif
     return t.summary();
 }

@@ -1716,12 +1716,13 @@ static void ggml_compute_forward_mul_mat_id(
                 lease = prefetch ? prefetch->acquire(external->context, cur_a, nb02, dst) :
                     external->acquire(external->context, cur_a, nb02);
                 if (prefetch && lease.data) {
-                    int next = cur_a + 1;
-                    while (next < n_as && !matrix_row_counts[next]) {
-                        ++next;
-                    }
-                    if (next < n_as) {
-                        prefetch->issue(external->context, dst, next, nb02);
+                    const unsigned window = prefetch->window == 2 ? 2 : 1;
+                    unsigned issued = 0;
+                    for (int next = cur_a + 1; next < n_as && issued < window; ++next) {
+                        if (matrix_row_counts[next]) {
+                            prefetch->issue(external->context, dst, next, nb02);
+                            ++issued;
+                        }
                     }
                 }
                 params->threadpool->external_expert_data = lease.data;

@@ -158,7 +158,8 @@ struct llama_expert_cache::admission {
 struct llama_expert_cache::prefetch_state {
     enum class state { empty, queued, reading, ready, failed };
     state status = state::empty;
-    bool stopping = false, discard = false;
+    bool stopping = false, discard = false, consumer = false;
+    uint64_t id = 0;
     const void * scope = nullptr;
     key expert{};
     size_t bytes = 0;
@@ -167,7 +168,7 @@ struct llama_expert_cache::prefetch_state {
     uint64_t submit_ns = 0, ready_ns = 0, trace_compute_end_ns = 0;
     uint64_t compute_from_ns = 0, compute_to_ns = 0;
 
-    void account_overlap() {
+    void account_overlap(prefetch_statistics & stats) {
         if (!end_ns || !compute_to_ns) {
             return;
         }
@@ -184,12 +185,13 @@ struct llama_expert_cache::prefetch_state {
     std::thread thread;
 };
 
-size_t llama_expert_cache::prefetch_bytes(size_t max_expert_bytes) {
+size_t llama_expert_cache::prefetch_bytes(size_t max_expert_bytes, size_t count) {
     const size_t stride = aligned_size(max_expert_bytes);
-    if (stride > SIZE_MAX - aligned_size(sizeof(prefetch_state))) {
+    if (count > 2 || stride > SIZE_MAX - aligned_size(sizeof(prefetch_state)) ||
+            (count && stride + aligned_size(sizeof(prefetch_state)) > SIZE_MAX / count)) {
         throw std::overflow_error("expert prefetch size overflow");
     }
-    return stride + aligned_size(sizeof(prefetch_state));
+    return count * (stride + aligned_size(sizeof(prefetch_state)));
 }
 
 uint64_t llama_expert_cache::prefetch_reader_id() noexcept {
@@ -205,18 +207,31 @@ void llama_expert_cache::set_prefetch_delivery_trace(delivery_fn callback, void 
 
 void llama_expert_cache::prefetch_loop() {
     std::unique_lock<std::mutex> lock(mutex);
-    auto & job = *pending;
+    auto & stats = pending->stats;
     for (;;) {
-        changed.wait(lock, [&] { return job.stopping || job.status == prefetch_state::state::queued; });
-        if (job.stopping) {
+        prefetch_state * queued = nullptr;
+        changed.wait(lock, [&] {
+            for (size_t i = 0; i < prefetch_slots; ++i) {
+                auto & item = pending[i];
+                if (item.status == prefetch_state::state::queued &&
+                        (!queued || (item.consumer != queued->consumer ? item.consumer : item.id < queued->id))) {
+                    queued = &item;
+                }
+            }
+            return pending->stopping || queued;
+        });
+        if (pending->stopping) {
             return;
         }
+        auto & job = *queued;
         job.status = prefetch_state::state::reading;
-        ++job.stats.reads_started;
-        job.stats.requested_bytes += job.bytes;
+        measure_prefetch();
+        const auto generation = job.id;
+        ++stats.reads_started;
+        stats.requested_bytes += job.bytes;
         ++counters.disk_reads;
         job.start_ns = timestamp_ns();
-        current_prefetch_id = job.stats.issued;
+        current_prefetch_id = generation;
         lock.unlock();
         bool success = false;
         try {
@@ -227,38 +242,42 @@ void llama_expert_cache::prefetch_loop() {
         current_prefetch_id = 0;
         const auto finish = timestamp_ns();
         lock.lock();
+        // Reading records are never recycled until this worker has drained the Reader.
+        assert(job.id == generation);
         job.end_ns = finish;
-        job.account_overlap();
-        job.stats.reader_ns += finish - job.start_ns;
+        job.account_overlap(stats);
+        stats.reader_ns += finish - job.start_ns;
         counters.io_wait_ns += finish - job.start_ns;
         if (success) {
-            ++job.stats.reads_completed;
-            job.stats.bytes_read += job.bytes;
+            ++stats.reads_completed;
+            stats.bytes_read += job.bytes;
             counters.bytes_read += job.bytes;
         } else {
-            ++job.stats.reads_failed;
+            ++stats.reads_failed;
         }
         job.status = success ? prefetch_state::state::ready : prefetch_state::state::failed;
-        if (job.delivery && success) job.ready_ns = timestamp_ns();
+        if (pending->delivery && success) job.ready_ns = timestamp_ns();
         if (job.discard) {
-            discard_prefetch();
+            discard_prefetch(job);
         }
+        measure_prefetch();
         changed.notify_all();
     }
 }
 
-void llama_expert_cache::discard_prefetch() {
-    auto & job = *pending;
+void llama_expert_cache::discard_prefetch(prefetch_state & job) {
+    if (job.consumer) return;
+    auto & stats = pending->stats;
     switch (job.status) {
         case prefetch_state::state::reading:
             job.discard = true;
             return;
         case prefetch_state::state::queued:
-            ++job.stats.cancelled;
+            ++stats.cancelled;
             break;
         case prefetch_state::state::ready:
-            ++job.stats.discarded;
-            job.stats.discarded_bytes += job.bytes;
+            ++stats.discarded;
+            stats.discarded_bytes += job.bytes;
             break;
         default:
             break;
@@ -272,37 +291,45 @@ void llama_expert_cache::try_prefetch(const void * scope, key expert, size_t byt
         return;
     }
     std::lock_guard<std::mutex> lock(mutex);
-    auto & job = *pending;
-    ++job.stats.requests;
-    if (job.status != prefetch_state::state::empty) {
-        if (job.scope == scope && same_key(job.expert, expert)) {
-            ++job.stats.duplicates;
-        } else {
-            ++job.stats.skipped_busy;
-        }
-        return;
-    }
-    const size_t residents = slot_count - (frequency != nullptr);
-    for (size_t index = 0; index < residents; ++index) {
-        if ((slots[index].status == slot::state::ready || slots[index].status == slot::state::loading) &&
-                same_key(slots[index].expert, expert)) {
-            ++job.stats.skipped_resident;
+    auto & stats = pending->stats;
+    if (pending->stopping) return;
+    ++stats.requests;
+    prefetch_state * available = nullptr;
+    for (size_t i = 0; i < prefetch_slots; ++i) {
+        auto & job = pending[i];
+        if (job.status == prefetch_state::state::empty) {
+            if (!available) available = &job;
+        } else if ((prefetch_slots > 1 || job.scope == scope) && same_key(job.expert, expert)) {
+            ++stats.duplicates;
             return;
         }
     }
+    if (!available) {
+        ++stats.skipped_busy;
+        return;
+    }
+    const size_t residents = prefetch_slots > 1 ? slot_count : slot_count - (frequency != nullptr);
+    for (size_t index = 0; index < residents; ++index) {
+        if ((slots[index].status == slot::state::ready || slots[index].status == slot::state::loading) &&
+                same_key(slots[index].expert, expert)) {
+            ++stats.skipped_resident;
+            return;
+        }
+    }
+    auto & job = *available;
     job.scope = scope;
     job.expert = expert;
     job.bytes = bytes;
     job.discard = false;
     job.start_ns = job.end_ns = 0;
     job.compute_from_ns = job.compute_to_ns = 0;
-    if (job.delivery) {
+    if (pending->delivery) {
         job.submit_ns = timestamp_ns();
         job.ready_ns = job.trace_compute_end_ns = 0;
     }
     job.status = prefetch_state::state::queued;
-    ++job.stats.issued;
-    job.stats.peak_in_use = 1;
+    job.id = ++stats.issued;
+    measure_prefetch();
     changed.notify_all();
 }
 
@@ -313,21 +340,46 @@ uint64_t llama_expert_cache::compute_begin() const noexcept {
 void llama_expert_cache::compute_end(const void * scope, uint64_t begin) {
     const auto end = timestamp_ns();
     std::lock_guard<std::mutex> lock(mutex);
-    if (pending && pending->scope == scope && !pending->discard) {
-        pending->compute_from_ns = begin;
-        pending->compute_to_ns = end;
-        if (pending->delivery) pending->trace_compute_end_ns = end;
-        pending->account_overlap();
+    for (size_t i = 0; i < prefetch_slots; ++i) {
+        auto & job = pending[i];
+        if (job.scope != scope || job.discard) continue;
+        job.compute_from_ns = begin;
+        job.compute_to_ns = end;
+        if (pending->delivery) job.trace_compute_end_ns = end;
+        job.account_overlap(pending->stats);
     }
 }
 
 void llama_expert_cache::finish_prefetch(const void * scope) {
+    if (!scope) return;
     std::unique_lock<std::mutex> lock(mutex);
-    if (pending && pending->scope == scope) {
-        discard_prefetch();
-        changed.notify_all();
-        changed.wait(lock, [&] { return pending->scope != scope; });
+    for (size_t i = 0; i < prefetch_slots; ++i) {
+        if (pending[i].scope == scope) discard_prefetch(pending[i]);
     }
+    if (!pending) return;
+    measure_prefetch();
+    changed.notify_all();
+    changed.wait(lock, [&] {
+        return std::none_of(pending, pending + prefetch_slots,
+            [=](const prefetch_state & job) { return job.scope == scope; });
+    });
+}
+
+void llama_expert_cache::measure_prefetch() {
+    size_t active = 0, queued = 0, reading = 0, ready = 0;
+    for (size_t i = 0; i < prefetch_slots; ++i) {
+        const auto state = pending[i].status;
+        active += state != prefetch_state::state::empty;
+        queued += state == prefetch_state::state::queued;
+        reading += state == prefetch_state::state::reading;
+        ready += state == prefetch_state::state::ready;
+    }
+    auto & stats = pending->stats;
+    stats.in_use = active;
+    stats.peak_in_use = std::max(stats.peak_in_use, active);
+    stats.peak_queued = std::max(stats.peak_queued, queued);
+    stats.peak_reading = std::max(stats.peak_reading, reading);
+    stats.peak_ready = std::max(stats.peak_ready, ready);
 }
 
 llama_expert_cache::prefetch_statistics llama_expert_cache::prefetch_stats() const {
@@ -335,9 +387,7 @@ llama_expert_cache::prefetch_statistics llama_expert_cache::prefetch_stats() con
     if (!pending) {
         return {};
     }
-    auto result = pending->stats;
-    result.in_use = pending->status != prefetch_state::state::empty;
-    return result;
+    return pending->stats;
 }
 
 size_t llama_expert_cache::required_bytes(size_t max_expert_bytes, size_t count, bool tinylfu) {
@@ -411,12 +461,14 @@ size_t llama_expert_cache::capacity_for_budget(size_t budget, size_t max_expert_
     return lower;
 }
 
-llama_expert_cache::llama_expert_cache(size_t budget, size_t max_expert_bytes, read_fn reader, void * reader_context, bool tinylfu, bool prefetch_enabled) :
-    reader(reader), reader_context(reader_context), max_expert_bytes(max_expert_bytes) {
-    if (!reader) {
-        throw std::invalid_argument("expert cache needs a reader");
+llama_expert_cache::llama_expert_cache(size_t budget, size_t max_expert_bytes, read_fn reader, void * reader_context,
+                                     bool tinylfu, size_t prefetch_slots, size_t prefetch_workers) :
+    reader(reader), reader_context(reader_context), max_expert_bytes(max_expert_bytes), prefetch_slots(prefetch_slots) {
+    if (!prefetch_workers && prefetch_slots) prefetch_workers = 1;
+    if (!reader || prefetch_slots > 2 || prefetch_workers > prefetch_slots) {
+        throw std::invalid_argument("invalid Expert reader or prefetch capacity");
     }
-    const size_t extra = prefetch_enabled ? prefetch_bytes(max_expert_bytes) : 0;
+    const size_t extra = prefetch_bytes(max_expert_bytes, prefetch_slots);
     if (budget < extra) {
         throw std::invalid_argument("expert cache budget cannot fit prefetch buffer");
     }
@@ -447,16 +499,30 @@ llama_expert_cache::llama_expert_cache(size_t budget, size_t max_expert_bytes, r
         stats.slot_stride = stride;
         std::fill_n(frequency->cells, stats.sketch_bytes, 0);
     }
-    if (prefetch_enabled) {
+    if (prefetch_slots) {
         auto * storage = static_cast<unsigned char *>(allocation) + base - sizeof(*this);
-        pending = ::new (storage) prefetch_state{};
-        pending->data = storage + aligned_size(sizeof(prefetch_state));
-        pending->stats.payload_bytes = stride;
-        pending->stats.management_bytes = aligned_size(sizeof(prefetch_state));
+        pending = ::new (storage) prefetch_state[prefetch_slots]();
+        auto & stats = pending->stats;
+        stats.staging_slots = prefetch_slots;
+        stats.payload_bytes = stride * prefetch_slots;
+        stats.management_bytes = extra - stats.payload_bytes;
+        for (size_t i = 0; i < prefetch_slots; ++i) {
+            pending[i].data = storage + stats.management_bytes + i * stride;
+        }
         try {
-            pending->thread = std::thread(&llama_expert_cache::prefetch_loop, this);
+            for (size_t i = 0; i < prefetch_workers; ++i) {
+                pending[i].thread = std::thread(&llama_expert_cache::prefetch_loop, this);
+            }
         } catch (...) {
-            pending->~prefetch_state();
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                pending->stopping = true;
+            }
+            changed.notify_all();
+            for (size_t i = 0; i < prefetch_slots; ++i) {
+                if (pending[i].thread.joinable()) pending[i].thread.join();
+                pending[i].~prefetch_state();
+            }
             ::operator delete(allocation, std::align_val_t(slot_alignment));
             throw;
         }
@@ -468,11 +534,13 @@ llama_expert_cache::~llama_expert_cache() {
         {
             std::lock_guard<std::mutex> lock(mutex);
             pending->stopping = true;
-            discard_prefetch();
+            for (size_t i = 0; i < prefetch_slots; ++i) discard_prefetch(pending[i]);
         }
         changed.notify_all();
-        pending->thread.join();
-        pending->~prefetch_state();
+        for (size_t i = 0; i < prefetch_slots; ++i) {
+            if (pending[i].thread.joinable()) pending[i].thread.join();
+        }
+        for (size_t i = 0; i < prefetch_slots; ++i) pending[i].~prefetch_state();
     }
     assert(counters.pinned_slots == 0 && counters.waiting_requests == 0);
 #ifndef NDEBUG
@@ -571,7 +639,7 @@ bool llama_expert_cache::release(slot & storage, uint64_t generation) noexcept {
     }
     if (--storage.references == 0) {
         --counters.pinned_slots;
-        if (frequency && &storage == slots + slot_count - 1) {
+        if (frequency && &storage == slots + slot_count - 1 && !storage.waiters) {
             storage.status = slot::state::empty;
         }
         changed.notify_all();
@@ -605,11 +673,17 @@ llama_expert_cache::lease llama_expert_cache::acquire(key expert, size_t bytes, 
     slot * selected = nullptr;
     decision outcome;
     for (;;) {
+        if (prefetch_slots > 1 && std::any_of(pending, pending + prefetch_slots, [&](const prefetch_state & job) {
+                return job.status != prefetch_state::state::empty && same_key(job.expert, expert) && job.bytes != bytes;
+            })) {
+            return {};
+        }
         slot * empty = nullptr;
-        for (size_t i = 0; i < residents; ++i) {
+        const size_t searchable = prefetch_slots > 1 ? slot_count : residents;
+        for (size_t i = 0; i < searchable; ++i) {
             auto & current = slots[i];
             if (current.status == slot::state::empty) {
-                if (!empty) {
+                if (!empty && i < residents) {
                     empty = &current;
                 }
                 continue;
@@ -639,8 +713,9 @@ llama_expert_cache::lease llama_expert_cache::acquire(key expert, size_t bytes, 
                 outcome.aged = frequency->observations == frequency->period;
                 frequency->observe(expert);
             }
-            if (pending && scope && pending->scope == scope) {
-                discard_prefetch();
+            if (prefetch_slots == 1 && scope && pending->scope == scope) {
+                discard_prefetch(*pending);
+                measure_prefetch();
                 changed.notify_all();
             }
             auto result = pin(current);
@@ -708,45 +783,66 @@ llama_expert_cache::lease llama_expert_cache::acquire(key expert, size_t bytes, 
     if (trace) {
         trace(trace_context, expert.tensor_source_id, expert.expert_id, bytes, false, selected - slots);
     }
-    if (pending && scope && pending->scope == scope) {
-        auto & job = *pending;
-        if (same_key(expert, job.expert) && bytes == job.bytes && !job.discard) {
+    if (pending) {
+        auto & stats = pending->stats;
+        prefetch_state * match = nullptr;
+        for (size_t i = 0; i < prefetch_slots; ++i) {
+            auto & candidate = pending[i];
+            if (candidate.status != prefetch_state::state::empty && !candidate.consumer &&
+                    (prefetch_slots > 1 || (scope && candidate.scope == scope && !candidate.discard)) &&
+                    same_key(expert, candidate.expert) && bytes == candidate.bytes) {
+                match = &candidate;
+                break;
+            }
+        }
+        if (match) {
+            auto & job = *match;
+            job.discard = false;
+            job.consumer = true;
+            if (prefetch_slots > 1 && job.status == prefetch_state::state::queued) {
+                ++stats.promotions;
+                changed.notify_all();
+            }
             const bool waited = job.status == prefetch_state::state::queued || job.status == prefetch_state::state::reading;
             uint64_t wait_begin_ns = 0, wait_end_ns = 0;
             if (waited) {
                 const auto wait_start = cache_clock::now();
-                if (job.delivery) wait_begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                if (pending->delivery) wait_begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         wait_start.time_since_epoch()).count();
-                ++job.stats.wait_count;
+                ++stats.wait_count;
                 changed.wait(lock, [&] {
                     return job.status != prefetch_state::state::queued && job.status != prefetch_state::state::reading;
                 });
-                if (job.delivery) wait_end_ns = timestamp_ns();
-                job.stats.wait_ns += elapsed_ns(wait_start);
+                if (pending->delivery) wait_end_ns = timestamp_ns();
+                stats.wait_ns += elapsed_ns(wait_start);
             }
+            job.consumer = false;
             if (job.status == prefetch_state::state::ready) {
                 // Slot metadata and generations keep their identity. Only unpinned payloads swap.
                 std::swap(selected->data, job.data);
                 if (waited) {
-                    ++job.stats.consumed_waited;
+                    ++stats.consumed_waited;
                 } else {
-                    ++job.stats.consumed_ready;
+                    ++stats.consumed_ready;
                 }
-                if (job.delivery) {
-                    job.delivery(job.delivery_context, job.stats.issued, waited,
+                if (pending->delivery) {
+                    pending->delivery(pending->delivery_context, job.id, waited,
                             {job.submit_ns, job.start_ns, job.end_ns, job.ready_ns, demand_begin,
                              wait_begin_ns, wait_end_ns, job.compute_from_ns, job.trace_compute_end_ns});
                 }
                 job.status = prefetch_state::state::empty;
                 job.scope = nullptr;
+                measure_prefetch();
                 selected->status = slot::state::ready;
                 auto result = pin(*selected);
                 changed.notify_all();
                 return result;
             }
-            ++job.stats.fallback_reads;
+            ++stats.fallback_reads;
+            discard_prefetch(job);
         }
-        discard_prefetch();
+        if (prefetch_slots == 1 && scope && pending->scope == scope) discard_prefetch(*pending);
+        measure_prefetch();
         changed.notify_all();
     }
     ++counters.disk_reads;
